@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise Gateway, Auth, Ledger, PostgreSQL and Redis in an isolated Compose project."""
 
+import argparse
 import base64
 import csv
 from concurrent.futures import ThreadPoolExecutor
@@ -701,11 +702,76 @@ def jwt_expiration(stack, api, alice):
     print("JWT expiration and Auth configuration restoration passed", flush=True)
 
 
-def run_e2e(stack):
+def start_stack(stack):
     stack.compose("up", "-d", "--build", "--wait", "--wait-timeout", "120", timeout=600)
     api = API(stack.gateway_port(), stack)
     api.request("GET", "/ping", 200, media="text/plain")
     print("Compose healthy and Gateway /ping passed", flush=True)
+    return api
+
+
+def demo_cases(stack, api):
+    email = "delivery-demo@example.test"
+    user = api.register(email)
+    token = api.login(email)
+    api.identity(token, user)
+    api.request("GET", "/api/budgets", 401, error_code="UNAUTHENTICATED")
+    budget = api.save_budget(token, 201, " Еда ", 100000)
+    api.budgets(token, [budget])
+    print("JWT accepted, unauthenticated request rejected, budget set to 1000 RUB", flush=True)
+
+    expenses = []
+    for amount, day in ((30000, 2), (20000, 3)):
+        payload = {"amount_minor": amount, "category": "еда", "date": f"2026-12-{day:02}"}
+        result = api.request("POST", "/api/transactions", 201, token=token, body=payload)
+        require(all(result.get(key) == value for key, value in payload.items()), "wrong saved expense")
+        expenses.append(result)
+        print(f"Expense {amount // 100} RUB accepted (201)", flush=True)
+    period = "?from=2026-12-01&to=2026-12-31"
+    summary_path = "/api/reports/summary" + period
+    expected = {"total_minor": 50000, "categories": [
+        {"category": "еда", "spent_minor": 50000, "limit_minor": 100000, "usage_percent": 50},
+    ]}
+    for _ in range(2):
+        require(api.request("GET", summary_path, 200, token=token) == expected,
+                "demo report must show 500 RUB and 50%")
+    logs = stack.compose("logs", "--no-color", "ledger")
+    require(re.findall(r"report cache (?:hit|miss|unavailable)", logs)[-2:] ==
+            ["report cache miss", "report cache hit"], "expected a cache miss followed by a hit")
+    print("Summary: 500 RUB, 50% of the budget; Redis miss, then hit", flush=True)
+
+    api.request("POST", "/api/transactions", 409, token=token, error_code="BUDGET_EXCEEDED",
+                body={"amount_minor": 60000, "category": "еда", "date": "2026-12-04"})
+    api.transactions(token, expenses, query=period)
+    require(api.request("GET", summary_path, 200, token=token) == expected, "rejected expense changed report")
+    print("Expense 600 RUB rejected (409 BUDGET_EXCEEDED); report unchanged", flush=True)
+
+    examples = ROOT / "examples"
+    valid = upload_csv(api, token, (examples / "transactions-valid.csv").read_bytes())
+    mixed = upload_csv(api, token, (examples / "transactions-with-errors.csv").read_bytes())
+    require(valid == {"total": 2, "imported": 2, "rejected": 0, "errors": []}, "valid sample import failed")
+    require((mixed["total"], mixed["imported"], mixed["rejected"]) == (3, 1, 2)
+            and [(item["record"], item["code"]) for item in mixed["errors"]]
+            == [(3, "INVALID_AMOUNT_MINOR"), (4, "INVALID_DATE")], "mixed sample summary differs")
+    path = "/api/transactions/export.csv?from=2024-02-01&to=2024-02-29"
+    rows = [CSV_COLUMNS, ["12500", "еда", 'Чай, "чёрный"\nс лимоном', "2024-02-29"],
+            ["12500", "еда", "Чай", "2024-02-29"]]
+    require(api.request("GET", path, 200, token=token, media="text/csv") == rows, "wrong CSV export")
+    print("CSV: valid file 2/2, mixed file 1/3; February export contains both accepted rows", flush=True)
+
+    stack.compose("restart", "postgres")
+    stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "postgres")
+    token = api.login(email)
+    api.identity(token, user)
+    api.budgets(token, [budget])
+    api.transactions(token, expenses, query=period)
+    require(api.request("GET", path, 200, token=token, media="text/csv") == rows, "CSV lost after restart")
+    stack.check_secret_logs()
+    print("Account, budget and expenses persisted after PostgreSQL restart", flush=True)
+
+
+def run_e2e(stack):
+    api = start_stack(stack)
     alice, bob, alice_token, bob_token = auth_cases(api)
     alice_food, bob_food = budget_cases(api, alice_token, bob_token, bob)
     extra_budgets, expenses_by_user = transaction_cases(api, alice, bob, alice_token, bob_token)
@@ -726,6 +792,7 @@ def run_e2e(stack):
     report_cache_cases(stack, api)
     stack.check_secret_logs()
     jwt_expiration(stack, api, alice)
+    demo_cases(stack, api)
 
 
 def interrupt(_signal, _frame):
@@ -733,6 +800,9 @@ def interrupt(_signal, _frame):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--demo", action="store_true", help="run the short delivery scenario")
+    args = parser.parse_args()
     signal.signal(signal.SIGTERM, interrupt)
     with tempfile.TemporaryDirectory(prefix="finance-e2e-") as directory:
         stack = Stack(directory)
@@ -741,7 +811,10 @@ def main():
         try:
             stack.validate_config()
             started = True
-            run_e2e(stack)
+            if args.demo:
+                demo_cases(stack, start_stack(stack))
+            else:
+                run_e2e(stack)
         except (Exception, KeyboardInterrupt) as error:
             failed = True
             # Avoid payloads and tracebacks, including malformed response bodies.

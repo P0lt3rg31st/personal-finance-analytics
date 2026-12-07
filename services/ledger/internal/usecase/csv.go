@@ -8,8 +8,10 @@ import (
 	"io"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/P0lt3rg31st/personal-finance-analytics/internal/csvlimits"
@@ -58,7 +60,8 @@ func (t *Transactions) ExportCSV(ctx context.Context, userID string, from, to *s
 			return nil, err
 		}
 		if err := writer.Write([]string{
-			strconv.FormatInt(expense.AmountMinor, 10), expense.Category, expense.Description, expense.Date.Format(time.DateOnly),
+			strconv.FormatInt(expense.AmountMinor, 10), escapeCSVText(expense.Category), escapeCSVText(expense.Description),
+			expense.Date.Format(time.DateOnly),
 		}); err != nil {
 			return nil, err
 		}
@@ -92,8 +95,39 @@ func (t *Transactions) ImportCSV(ctx context.Context, userID string, data []byte
 		if err != nil {
 			return domain.Transaction{}, ErrCSVAmount
 		}
-		return validateTransaction(userID, amount, fields[1], fields[2], fields[3])
+		return validateTransaction(userID, amount, unescapeCSVText(fields[1]), unescapeCSVText(fields[2]), fields[3])
 	})
+}
+
+// Quote text that a spreadsheet could interpret as a formula. Quoting a
+// literal leading apostrophe lets imports recover the original text as well.
+func escapeCSVText(value string) string {
+	if needsCSVTextEscape(value) {
+		return "'" + value
+	}
+	return value
+}
+
+func unescapeCSVText(value string) string {
+	if text, ok := strings.CutPrefix(value, "'"); ok && needsCSVTextEscape(text) {
+		return text
+	}
+	return value
+}
+
+func needsCSVTextEscape(value string) bool {
+	if strings.HasPrefix(value, "'") {
+		return true
+	}
+	for _, char := range value {
+		if strings.ContainsRune("=+-@＝＋－＠\t\r\n", char) {
+			return true
+		}
+		if !unicode.IsSpace(char) && char != '\uFEFF' {
+			return false
+		}
+	}
+	return false
 }
 
 type csvValidator func(context.Context, []string) (domain.Transaction, error)

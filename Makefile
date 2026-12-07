@@ -3,7 +3,7 @@ PROTOC_GEN_GO_VERSION := v1.36.11
 PROTOC_GEN_GO_GRPC_VERSION := v1.6.0
 MODULE := github.com/P0lt3rg31st/personal-finance-analytics
 
-.PHONY: test test-integration test-e2e
+.PHONY: test test-integration test-e2e demo
 test:
 	go test -race -coverprofile=cover.out ./...
 
@@ -12,6 +12,9 @@ test-integration:
 
 test-e2e:
 	python3 -u scripts/e2e.py
+
+demo:
+	python3 -u scripts/e2e.py --demo
 
 .PHONY: generate-proto
 generate-proto:
