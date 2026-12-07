@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            go.sum
+
+      - name: Check Go formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            printf 'Run gofmt on these files:\n%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build Go packages
+        run: go build ./...
+
+      - name: Test with race detection and coverage
+        run: go test -race -coverprofile=cover.out ./...
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: go-coverage
+          path: cover.out
+          if-no-files-found: error
+
+      - name: Validate Docker Compose configuration
+        run: docker compose --env-file .env.example config --quiet

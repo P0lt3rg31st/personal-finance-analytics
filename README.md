@@ -27,3 +27,9 @@ HTTP_ADDR=127.0.0.1:8080 go run ./services/gateway/cmd
 ```
 
 При отдельном запуске адрес HTTP-сервера задаётся переменной `HTTP_ADDR`. Порты по умолчанию для Gateway, Auth и Ledger составляют 8080, 8081 и 8082 соответственно.
+
+## Continuous Integration
+
+GitHub Actions запускает CI при pull request в `main` и при push в `main`. Workflow устанавливает версию Go из `go.mod`, кеширует зависимости и результаты сборки, проверяет форматирование через `gofmt`, запускает `go vet ./...`, `go build ./...` и `go test -race -coverprofile=cover.out ./...`.
+
+После успешных тестов `cover.out` доступен в артефакте `go-coverage` на странице запуска. CI проверяет конфигурацию Docker Compose с переменными из `.env.example` без запуска контейнеров.
