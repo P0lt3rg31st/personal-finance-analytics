@@ -72,7 +72,7 @@ func TestBudgetRoutes(t *testing.T) {
 		status                    int
 		want                      string
 	}{
-		{"create", "POST", alice, body, 201, storedJSON},
+		{"create at body size limit", "POST", alice, body + strings.Repeat(" ", 4096-len(body)), 201, storedJSON},
 		{"update", "POST", alice, body, 200, storedJSON},
 		{"list", "GET", alice, "", 200, `{"budgets":[` + storedJSON + `]}`},
 		{"empty list", "GET", bob, "", 200, `{"budgets":[]}`},

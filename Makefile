@@ -3,6 +3,16 @@ PROTOC_GEN_GO_VERSION := v1.36.11
 PROTOC_GEN_GO_GRPC_VERSION := v1.6.0
 MODULE := github.com/P0lt3rg31st/personal-finance-analytics
 
+.PHONY: test test-integration test-e2e
+test:
+	go test -race -coverprofile=cover.out ./...
+
+test-integration:
+	CGO_ENABLED=1 go test -race -tags integration -count=1 -timeout=3m -v ./...
+
+test-e2e:
+	python3 -u scripts/e2e.py
+
 .PHONY: generate-proto
 generate-proto:
 	@test "$$(protoc --version)" = "libprotoc $(PROTOC_VERSION)" || { echo "protoc $(PROTOC_VERSION) is required"; exit 1; }

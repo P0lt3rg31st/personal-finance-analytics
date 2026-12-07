@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Exercise Gateway, Auth, Ledger and PostgreSQL in an isolated Compose project."""
+
+import base64
+import datetime
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MAX_MINOR = 2**63 - 1
+JWT_PATTERN = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+")
+
+
+class TestFailure(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise TestFailure(message)
+
+
+class Stack:
+    def __init__(self, directory):
+        self.project = "finance-e2e-" + secrets.token_hex(8)
+        config = {
+            "GATEWAY_PORT": "0",
+            "POSTGRES_DB": "finance_e2e",
+            "POSTGRES_USER": "finance_e2e",
+            "POSTGRES_PASSWORD": secrets.token_hex(24),
+            "JWT_SECRET": secrets.token_hex(32),
+            "JWT_TTL": "1h",
+        }
+        self.password = secrets.token_hex(16)
+        self.sensitive = [config["JWT_SECRET"], config["POSTGRES_PASSWORD"], self.password]
+        self.env = {
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("COMPOSE_") and key not in config
+        }
+        env_file = Path(directory) / "compose.env"
+        with env_file.open("x") as stream:
+            stream.write("".join(f"{key}={value}\n" for key, value in config.items()))
+        env_file.chmod(0o600)
+        self.command = [
+            "docker", "compose", "--project-name", self.project,
+            "--project-directory", str(ROOT), "--file", str(ROOT / "compose.yaml"),
+            "--env-file", str(env_file),
+        ]
+
+    def redact(self, output):
+        for value in self.sensitive:
+            output = output.replace(value, "[redacted]")
+        return JWT_PATTERN.sub("[redacted JWT]", output)
+
+    def compose(self, *args, timeout=180, env=None):
+        try:
+            result = subprocess.run(
+                [*self.command, *args], env={**self.env, **(env or {})}, cwd=ROOT,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                errors="replace", timeout=timeout, check=False,
+            )
+        except subprocess.TimeoutExpired as error:
+            output = (error.stdout or b"").decode(errors="replace")
+            raise TestFailure(f"Compose {args[0]} timed out\n{self.redact(output)}") from None
+        if result.returncode:
+            raise TestFailure(f"Compose {args[0]} failed ({result.returncode})\n"
+                              + self.redact(result.stdout))
+        return result.stdout
+
+    def validate_config(self):
+        config = json.loads(self.compose("config", "--format", "json"))
+        services = config["services"]
+        published = {name for name, service in services.items() if service.get("ports")}
+        require(published == {"gateway"}, "only Gateway should publish a port")
+        ports = services["gateway"]["ports"]
+        require(len(ports) == 1 and ports[0]["host_ip"] == "127.0.0.1"
+                and str(ports[0]["published"]) == "0", "expected a dynamic loopback port")
+        volumes = config["volumes"]
+        require("postgres_data" in volumes and all(
+            not volume.get("external") and volume["name"] == f"{self.project}_{key}"
+            for key, volume in volumes.items()
+        ), "expected volumes scoped to the test project")
+
+    def gateway_port(self):
+        address = self.compose("port", "gateway", "8080").strip()
+        match = re.fullmatch(r"127\.0\.0\.1:([1-9][0-9]*)", address)
+        require(match and int(match[1]) <= 65535, "Compose did not allocate a loopback Gateway port")
+        return int(match[1])
+
+    def check_secret_logs(self):
+        output = self.compose("logs", "--no-color")
+        require(output == self.redact(output), "a test credential or JWT appeared in service logs")
+
+    def diagnostics(self):
+        for args in (("ps", "-a"), ("logs", "--no-color", "--tail", "100")):
+            try:
+                print(self.redact(self.compose(*args, timeout=20)), file=sys.stderr)
+            except TestFailure as error:
+                print(error, file=sys.stderr)
+
+
+class API:
+    def __init__(self, port, stack):
+        self.port = port
+        self.stack = stack
+
+    def request(self, method, path, status, *, token=None, body=None, headers=None,
+                error_code=None, media="application/json"):
+        label = f"{method} {path.split('?')[0]} expected {status}"
+        if error_code:
+            label += f"/{error_code}"
+        request_headers = dict(headers or {})
+        if token is not None:
+            request_headers["Authorization"] = "Bearer " + token
+        if isinstance(body, dict):
+            body = json.dumps(body)
+        if body is not None:
+            request_headers.setdefault("Content-Type", "application/json")
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            connection.request(method, path, body=body, headers=request_headers)
+            response = connection.getresponse()
+            require(response.status == status, f"{label}, got HTTP {response.status}")
+            require(response.headers.get_content_type() == media, f"{label}: wrong Content-Type")
+            if error_code == "UNAUTHENTICATED":
+                require(response.getheader("WWW-Authenticate") == "Bearer",
+                        f"{label}: missing Bearer challenge")
+            if path == "/api/auth/login" and status == 200:
+                require(response.getheader("Cache-Control") == "no-store",
+                        f"{label}: missing no-store")
+            raw = response.read()
+        except (OSError, http.client.HTTPException) as error:
+            raise TestFailure(f"{label}: {type(error).__name__}") from None
+        finally:
+            connection.close()
+        if media == "text/plain":
+            require(raw == b"pong\n", f"{label}: wrong ping body")
+            return None
+        try:
+            payload = json.loads(raw)
+        except (ValueError, UnicodeError):
+            raise TestFailure(f"{label}: invalid JSON response") from None
+        require(isinstance(payload, dict), f"{label}: expected JSON object")
+        if error_code:
+            error = payload.get("error")
+            require(set(payload) == {"error"} and isinstance(error, dict)
+                    and error.get("code") == error_code
+                    and isinstance(error.get("message"), str) and error["message"].strip(),
+                    f"{label}: wrong error payload")
+        return payload
+
+    def register(self, email):
+        result = self.request("POST", "/api/auth/register", 201,
+                              body={"email": email, "password": self.stack.password})
+        user = result.get("user_id")
+        require(set(result) == {"user_id", "email"} and isinstance(user, str)
+                and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", user)
+                and uuid.UUID(user).int != 0 and result["email"] == email.strip().lower(),
+                "registration returned an unexpected account")
+        return user
+
+    def login(self, email):
+        result = self.request("POST", "/api/auth/login", 200,
+                              body={"email": email, "password": self.stack.password})
+        token = result.get("access_token")
+        require(set(result) == {"access_token"} and isinstance(token, str)
+                and JWT_PATTERN.fullmatch(token), "login did not return a JWT")
+        self.stack.sensitive.append(token)
+        return token
+
+    def identity(self, token, user, spoof=None):
+        query = f"?user_id={spoof}" if spoof else ""
+        headers = {"X-User-ID": spoof} if spoof else {}
+        result = self.request("GET", "/api/auth/me" + query, 200, token=token, headers=headers)
+        require(result == {"user_id": user}, "unexpected authenticated identity")
+
+    def save_budget(self, token, status, category, limit):
+        result = self.request("POST", "/api/budgets", status, token=token,
+                              body={"category": category, "limit_minor": limit})
+        require(set(result) == {"category", "limit_minor", "created_at", "updated_at"}
+                and result["category"] == category.strip().lower()
+                and type(result["limit_minor"]) is int and result["limit_minor"] == limit,
+                "unexpected saved category or amount")
+        try:
+            created = datetime.datetime.fromisoformat(result["created_at"])
+            updated = datetime.datetime.fromisoformat(result["updated_at"])
+            require(created.tzinfo and updated.tzinfo and updated >= created,
+                    "budget timestamps must include a timezone and be ordered")
+        except (TypeError, ValueError):
+            raise TestFailure("invalid budget timestamps") from None
+        return result
+
+    def budgets(self, token, expected, spoof=None):
+        query = f"?user_id={spoof}" if spoof else ""
+        headers = {"X-User-ID": spoof} if spoof else {}
+        result = self.request("GET", "/api/budgets" + query, 200, token=token, headers=headers)
+        rows = result.get("budgets")
+        require(isinstance(rows, list) and all(isinstance(row, dict)
+                and type(row.get("limit_minor")) is int for row in rows)
+                and result == {"budgets": expected}, "unexpected budget list or ownership")
+
+
+def auth_cases(api):
+    alice, bob = api.register(" Alice@example.test "), api.register("bob@example.test")
+    require(alice != bob, "registered users share the same ID")
+    alice_token, bob_token = api.login(" ALICE@example.test "), api.login("bob@example.test")
+    api.identity(alice_token, alice, spoof=bob)
+    api.identity(bob_token, bob)
+    api.request("POST", "/api/auth/register", 409, error_code="EMAIL_TAKEN",
+                body={"email": "ALICE@example.test", "password": api.stack.password})
+    api.request("POST", "/api/auth/register", 400, error_code="INVALID_EMAIL",
+                body={"email": "invalid", "password": api.stack.password})
+    wrong_password = api.request(
+        "POST", "/api/auth/login", 401, error_code="INVALID_CREDENTIALS",
+        body={"email": "alice@example.test", "password": "incorrect-password"},
+    )
+    unknown_user = api.request(
+        "POST", "/api/auth/login", 401, error_code="INVALID_CREDENTIALS",
+        body={"email": "missing@example.test", "password": api.stack.password},
+    )
+    require(wrong_password == unknown_user, "login response reveals whether an account exists")
+    api.request("GET", "/api/auth/me", 401, error_code="UNAUTHENTICATED")
+    message, signature = alice_token.rsplit(".", 1)
+    tampered = message + "." + ("A" if signature[0] != "A" else "B") + signature[1:]
+    api.request("GET", "/api/auth/me", 401, error_code="UNAUTHENTICATED", token=tampered)
+    print("Auth, invalid credentials, JWT signature and verified identity passed", flush=True)
+    return alice, bob, alice_token, bob_token
+
+
+def budget_cases(api, alice_token, bob_token, bob):
+    api.budgets(bob_token, [])
+    first = api.save_budget(alice_token, 201, " Food ", 1)
+    updated = api.save_budget(alice_token, 200, "fOoD", MAX_MINOR)
+    require(first["created_at"] == updated["created_at"], "upsert changed created_at")
+    api.budgets(alice_token, [updated], spoof=bob)
+    api.budgets(bob_token, [])
+    other = api.save_budget(bob_token, 201, "food", 12500)
+    api.request("GET", "/api/budgets", 401, error_code="UNAUTHENTICATED")
+    api.request("POST", "/api/budgets", 401, error_code="UNAUTHENTICATED",
+                body={"category": "food", "limit_minor": 2})
+    for body, code in (
+        ({"category": "food", "limit_minor": 2, "user_id": bob}, "INVALID_JSON"),
+        ({"category": "food", "limit_minor": MAX_MINOR + 1}, "INVALID_JSON"),
+        ({"category": "food", "limit_minor": 1.5}, "INVALID_JSON"),
+        ({"category": "food", "limit_minor": 0}, "INVALID_LIMIT_MINOR"),
+        ({"category": "  ", "limit_minor": 1}, "INVALID_CATEGORY"),
+        ('{"category":', "INVALID_JSON"),
+    ):
+        api.request("POST", "/api/budgets", 400, token=alice_token, body=body, error_code=code)
+    api.budgets(alice_token, [updated], spoof=bob)
+    api.budgets(bob_token, [other])
+    print("Budget create, upsert, int64 limits, invalid input and isolation passed", flush=True)
+    return updated, other
+
+
+def set_auth_ttl(stack, ttl):
+    stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "auth",
+                  env={"JWT_TTL": ttl} if ttl else None)
+    # Reconnect Gateway after Auth is recreated and may have a new IP.
+    stack.compose("restart", "--no-deps", "gateway")
+    stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "gateway")
+
+
+def remaining_ttl(token):
+    payload = token.split(".")[1]
+    claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+    require(isinstance(claims, dict) and type(claims.get("exp")) is int,
+            "Auth issued a JWT without an integer exp")
+    return claims["exp"] - time.time()
+
+
+def jwt_expiration(stack, api, alice):
+    try:
+        set_auth_ttl(stack, "10s")
+        api.port = stack.gateway_port()
+        short_token = api.login("alice@example.test")
+        api.identity(short_token, alice)
+        remaining = remaining_ttl(short_token)
+        require(0 < remaining <= 10, "Auth did not issue a token with the short TTL")
+        time.sleep(remaining + 0.25)
+        api.request("GET", "/api/auth/me", 401, token=short_token, error_code="UNAUTHENTICATED")
+        stack.check_secret_logs()
+    finally:
+        # The override applies to a single Compose invocation.
+        set_auth_ttl(stack, None)
+    api.port = stack.gateway_port()
+    token = api.login("alice@example.test")
+    api.identity(token, alice)
+    require(3500 < remaining_ttl(token) <= 3600, "Auth did not restore the original TTL")
+    stack.check_secret_logs()
+    print("JWT expiration and Auth configuration restoration passed", flush=True)
+
+
+def run_e2e(stack):
+    stack.compose("up", "-d", "--build", "--wait", "--wait-timeout", "120", timeout=600)
+    api = API(stack.gateway_port(), stack)
+    api.request("GET", "/ping", 200, media="text/plain")
+    print("Compose healthy and Gateway /ping passed", flush=True)
+    alice, bob, alice_token, bob_token = auth_cases(api)
+    updated, other = budget_cases(api, alice_token, bob_token, bob)
+    stack.compose("restart", "postgres")
+    stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "postgres")
+    api.budgets(api.login("alice@example.test"), [updated])
+    api.budgets(api.login("bob@example.test"), [other])
+    print("Accounts and budgets persisted after PostgreSQL restart", flush=True)
+    stack.check_secret_logs()
+    jwt_expiration(stack, api, alice)
+
+
+def interrupt(_signal, _frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    signal.signal(signal.SIGTERM, interrupt)
+    with tempfile.TemporaryDirectory(prefix="finance-e2e-") as directory:
+        stack = Stack(directory)
+        started = False
+        failed = False
+        try:
+            stack.validate_config()
+            started = True
+            run_e2e(stack)
+        except (Exception, KeyboardInterrupt) as error:
+            failed = True
+            # Avoid payloads and tracebacks, including malformed response bodies.
+            detail = f": {stack.redact(str(error))}" if isinstance(error, TestFailure) else ""
+            print(f"E2E failed ({type(error).__name__}){detail}", file=sys.stderr)
+            if started:
+                stack.diagnostics()
+        finally:
+            if started:
+                try:
+                    stack.compose("down", "--volumes", "--remove-orphans", timeout=90)
+                except TestFailure as error:
+                    failed = True
+                    print(error, file=sys.stderr)
+                    stack.diagnostics()
+        if not failed:
+            print("E2E passed and isolated environment removed", flush=True)
+        return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

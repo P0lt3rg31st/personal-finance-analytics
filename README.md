@@ -18,7 +18,6 @@ if [ ! -f .env ]; then
 fi
 docker compose config --quiet
 docker compose up -d --build --wait
-curl -i http://localhost:8080/ping
 ```
 
 `GET /ping` возвращает `200 OK` и тело `pong`. В Compose Gateway доступен на `127.0.0.1`. Если в `.env` задан другой `GATEWAY_PORT`, используйте его в URL проверки. Auth, Ledger, PostgreSQL и Redis доступны внутри сети Compose. Состояние сервисов, включая завершившийся `migrate`, показывает `docker compose ps -a`.
@@ -75,53 +74,24 @@ curl -i "$base/api/auth/me" -H "Authorization: Bearer ${alice_token%.*}.AAAA"
 unset alice_token bob_token
 ```
 
-Для проверки истечения в локальном Compose выполните `JWT_TTL=5s docker compose up -d --wait auth gateway`, получите токен через `token=$(login "$email")`, подождите 6 секунд и вызовите `curl -i "$base/api/auth/me" -H "Authorization: Bearer $token"`. Ожидается `401 UNAUTHENTICATED`. Команда `docker compose up -d --wait auth gateway` восстановит TTL из обычной конфигурации при отсутствии экспортированной переменной `JWT_TTL`.
-
 ## Управление бюджетами
 
 `POST /api/budgets` принимает JSON с `category` и `limit_minor` размером до 4096 байт. Ledger обрезает пробелы по краям категории, приводит её к нижнему регистру и проверяет длину от 1 до 100 символов после нормализации. Лимит задаётся целым числом копеек от 1 до `9223372036854775807`. Для каждой категории у пользователя хранится один текущий месячный лимит в RUB. Первое сохранение возвращает `201`, повторное для той же нормализованной категории обновляет лимит и возвращает `200` с сохранённым бюджетом. `created_at` сохраняется при обновлении.
 
 `GET /api/budgets` возвращает `200` и объект `{"budgets":[...]}` с бюджетами пользователя по категориям. При отсутствии бюджетов массив пустой. Оба маршрута требуют JWT. Gateway берёт UUID из `sub` проверенного токена. Неизвестные поля JSON, включая `user_id`, дают `400 INVALID_JSON`. Пустая категория даёт `400 INVALID_CATEGORY`, неположительный лимит — `400 INVALID_LIMIT_MINOR`, отсутствующий или неверный JWT — `401 UNAUTHENTICATED`.
 
-Для ручной проверки запустите `docker compose up -d --build --wait` и переиспользуйте функции `register` и `login` из примера выше. Команды рассчитаны на двух новых тестовых пользователей.
+Пример запросов с токеном из раздела регистрации.
 
 ```sh
-suffix=$(date +%s)
-budget_alice="budget-alice-$suffix@example.com"
-budget_bob="budget-bob-$suffix@example.com"
-register "$budget_alice" > /dev/null
-register "$budget_bob" > /dev/null
-alice_token=$(login "$budget_alice")
-bob_token=$(login "$budget_bob")
-
-# 201, категория food, лимит 100000 копеек.
-curl -si "$base/api/budgets" -H "Authorization: Bearer $alice_token" \
+curl -i "$base/api/budgets" -H "Authorization: Bearer $alice_token" \
   -H 'Content-Type: application/json' --data '{"category":" Food ","limit_minor":100000}'
-# 200, обновлённый лимит 125000 копеек.
-curl -si "$base/api/budgets" -H "Authorization: Bearer $alice_token" \
+curl -i "$base/api/budgets" -H "Authorization: Bearer $alice_token" \
   -H 'Content-Type: application/json' --data '{"category":"food","limit_minor":125000}'
-# 200, один бюджет у первого пользователя и пустой массив у второго.
-curl -fsS "$base/api/budgets" -H "Authorization: Bearer $alice_token" |
-  jq -e '.budgets | length == 1 and .[0].category == "food" and .[0].limit_minor == 125000'
-curl -fsS "$base/api/budgets" -H "Authorization: Bearer $bob_token" |
-  jq -e '.budgets == []'
-# 400 INVALID_LIMIT_MINOR и 401 UNAUTHENTICATED.
-curl -si "$base/api/budgets" -H "Authorization: Bearer $alice_token" \
-  -H 'Content-Type: application/json' --data '{"category":"food","limit_minor":0}'
-curl -si "$base/api/budgets"
-```
-
-Чтобы проверить сохранение бюджета через HTTP после перезапуска базы, выполните команды в том же терминале.
-
-```sh
-docker compose restart postgres
-docker compose up -d --no-deps --wait postgres
-curl -fsS "$base/api/budgets" -H "Authorization: Bearer $alice_token" |
-  jq -e '.budgets | length == 1 and .[0].limit_minor == 125000'
+curl -fsS "$base/api/budgets" -H "Authorization: Bearer $alice_token"
 unset alice_token bob_token
 ```
 
-## Приложения и тесты
+## Приложения
 
 Точки входа находятся в `services/gateway/cmd`, `services/auth/cmd` и `services/ledger/cmd`. Gateway при запуске проверяет состояние обоих gRPC-сервисов. Каждый вызов из Gateway ограничен тремя секундами и учитывает более ранний дедлайн вызывающего кода. После запуска `/ping` проверяет доступность самого Gateway.
 
@@ -137,24 +107,6 @@ HTTP_ADDR=127.0.0.1:8080 go run ./services/gateway/cmd
 
 При отдельном запуске Gateway подключается к `127.0.0.1:50051` и `127.0.0.1:50052` по умолчанию. Адреса можно переопределить через `AUTH_GRPC_ADDR` и `LEDGER_GRPC_ADDR`.
 
-## Интеграционные тесты PostgreSQL
-
-Тесты проверяют применение, повторный запуск и откат миграций, регистрацию и вход через PostgreSQL, хранение хеша, upsert бюджета, изоляцию данных по пользователям и откат транзакции. При конкурентном upsert одной пары пользователь–категория только одна операция сообщает о создании бюджета. Отдельный тест проверяет срок действия блокировки и независимость блокировок разных пар. Тесты создают временные схемы в PostgreSQL из Compose. Для запуска с настройками PostgreSQL из `.env.example` выполните следующие команды. Если у базы другие имя, пользователь или пароль, передайте соответствующие значения `PGDATABASE`, `PGUSER` и `PGPASSWORD`.
-
-```sh
-docker info
-docker compose up -d --build --wait
-docker compose logs migrate
-curl -fsS http://127.0.0.1:8080/ping
-
-docker build --target build --build-arg PACKAGE=./migrations/cmd -t finance-db-tests .
-network=$(docker inspect --format '{{range $name, $net := .NetworkSettings.Networks}}{{$name}}{{end}}' "$(docker compose ps -q postgres)")
-docker run --rm --network "$network" \
-  -e PGHOST=postgres -e PGDATABASE=finance -e PGUSER=finance \
-  -e PGPASSWORD=finance_local -e PGSSLMODE=disable -e CGO_ENABLED=0 \
-  finance-db-tests go test -tags integration -count=1 -timeout=2m -v ./...
-```
-
 ## Protobuf
 
 Исходные контракты находятся в `api/proto`, сгенерированные файлы Go — в `api/gen`. Для повторной генерации нужны `make`, Go и `protoc` версии 36.1 со стандартными include-файлами. Команда устанавливает закреплённые версии плагинов во временный каталог.
@@ -166,8 +118,20 @@ go test ./...
 
 `go test ./services/gateway/internal/grpcclient -run TestGRPCSmoke -v` проверяет обращение к Auth и Ledger через реальные локальные TCP-соединения. При запуске Compose состояние gRPC-серверов проверяют healthchecks, а Gateway выполняет собственную проверку через свои gRPC-подключения.
 
-## Continuous Integration
+## Automated Testing
 
-GitHub Actions запускает CI при pull request в `main` и при push в `main`. Workflow устанавливает версию Go из `go.mod`, кеширует зависимости и результаты сборки, проверяет форматирование через `gofmt`, запускает `go vet ./...`, `go build ./...` и `go test -race -coverprofile=cover.out ./...`.
+Команды для локального запуска совпадают с командами CI. Для Go-тестов с race detector нужны Go из `go.mod`, поддерживаемая платформа, C-компилятор и доступ к loopback TCP для gRPC smoke-теста.
 
-После успешных тестов `cover.out` доступен в артефакте `go-coverage` на странице запуска. CI проверяет конфигурацию Docker Compose с переменными из `.env.example` без запуска контейнеров.
+| Команда | Что проверяет | Требования |
+|---|---|---|
+| `make test` | Unit, HTTP, gRPC smoke, race detector, запись `cover.out` | Go и C-компилятор |
+| `make test-integration` | Все тесты с `integration` и race detector, включая Goose, репозитории, конкурентный upsert и SQL-блокировки | Go, C-компилятор и отдельная тестовая PostgreSQL |
+| `make test-e2e` | Полный Compose, HTTP-коды и тела ответов Auth и Budget, истечение JWT, изоляция и сохранность после перезапуска PostgreSQL | Python 3.11+, Docker Engine и Docker Compose с `up --wait` |
+
+Для `make test-integration` задайте `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` и `PGSSLMODE` для выделенной тестовой PostgreSQL. Учётной записи нужно право создавать схемы. Тесты применяют миграции в собственных временных схемах и удаляют эти схемы при завершении. В CI сервис PostgreSQL и переменные подготавливаются автоматически.
+
+E2E создаёт случайный Compose project, закрытый временный файл конфигурации с новым JWT-секретом и отдельный том PostgreSQL. Docker назначает свободный порт на `127.0.0.1`. После проверки проект и его том удаляются. Обычные `.env`, контейнеры и тома разработчика остаются сохранены. Примеры `curl` выше показывают формат API. Для регрессионной проверки достаточно запуска автотестов.
+
+GitHub Actions выполняет `unit`, `integration` и `e2e` при pull request в `main` и при push в `main`. `unit` также проверяет `gofmt`, `go vet` и сборку, после успешного запуска публикует артефакт `go-coverage` с `cover.out`. При ошибке E2E публикуется `e2e-diagnostics` со статусами и логами тестовых контейнеров. Значения секретов и JWT скрываются.
+
+[Матрица приёмки](docs/testing.md) связывает тесты с десятью критериями оценивания. Тесты новых этапов добавляются вместе с бизнес-логикой и включаются в обязательный CI.
