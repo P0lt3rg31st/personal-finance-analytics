@@ -53,7 +53,7 @@ func (r *Reports) Summary(ctx context.Context, userID string, from, to *string) 
 	if err != nil {
 		return domain.Summary{}, err
 	}
-	key := fmt.Sprintf("report:summary:v1:%s:%s:%s:%d", strings.ToLower(userID), start.Format(time.DateOnly), end.Format(time.DateOnly), version)
+	key := fmt.Sprintf("report:summary:v1:%s:%s:%s:%s", strings.ToLower(userID), start.Format(time.DateOnly), end.Format(time.DateOnly), version)
 	result, hit, cacheErr := r.cache.Get(ctx, key)
 	switch {
 	case cacheErr != nil:

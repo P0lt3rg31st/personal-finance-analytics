@@ -26,7 +26,7 @@ type ReportReader interface {
 
 type VersionedReportReader interface {
 	ReportReader
-	ReportVersion(ctx context.Context, userID string) (int64, error)
+	ReportVersion(ctx context.Context, userID string) (string, error)
 }
 
 type ReportCache interface {

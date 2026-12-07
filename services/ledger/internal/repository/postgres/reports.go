@@ -14,11 +14,16 @@ import (
 
 var _ usecase.VersionedReportReader = (*Repository)(nil)
 
-func (r *Repository) ReportVersion(ctx context.Context, userID string) (int64, error) {
-	const query = `SELECT COALESCE((SELECT report_version FROM users WHERE id = $1), 0)`
-	var version int64
+func (r *Repository) ReportVersion(ctx context.Context, userID string) (string, error) {
+	// One MVCC snapshot counts every committed change regardless of the order
+	// in which independent categories commit. SUM(bigint) returns numeric.
+	const query = `SELECT (
+		COALESCE((SELECT report_version_base FROM users WHERE id = $1), 0) +
+		COALESCE((SELECT SUM(version) FROM report_category_versions WHERE user_id = $1), 0)
+	)::text`
+	var version string
 	if err := r.pool.QueryRow(ctx, query, userID).Scan(&version); err != nil {
-		return 0, fmt.Errorf("read report version: %w", err)
+		return "", fmt.Errorf("read report version: %w", err)
 	}
 	return version, nil
 }

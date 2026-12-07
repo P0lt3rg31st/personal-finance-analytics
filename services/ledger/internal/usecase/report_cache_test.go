@@ -14,10 +14,10 @@ import (
 
 type versionedReaderStub struct {
 	ReportReader
-	version int64
+	version string
 }
 
-func (r *versionedReaderStub) ReportVersion(context.Context, string) (int64, error) {
+func (r *versionedReaderStub) ReportVersion(context.Context, string) (string, error) {
 	return r.version, nil
 }
 
@@ -45,7 +45,7 @@ func TestReportCache(t *testing.T) {
 	cache := &reportCacheStub{entries: make(map[string]domain.Summary)}
 	var log bytes.Buffer
 	calls := 0
-	reader := &versionedReaderStub{ReportReader: reportReaderFunc(func(context.Context, string, time.Time, time.Time) ([]domain.CategorySpending, error) {
+	reader := &versionedReaderStub{version: "0", ReportReader: reportReaderFunc(func(context.Context, string, time.Time, time.Time) ([]domain.CategorySpending, error) {
 		calls++
 		return []domain.CategorySpending{{Category: "private-category", SpentMinor: int64(calls)}}, nil
 	})}
@@ -62,7 +62,7 @@ func TestReportCache(t *testing.T) {
 	check(bob, start, end, 2)
 	check(alice, end, end, 3)
 	check(alice, start, next, 4)
-	reader.version++
+	reader.version = "1"
 	check(alice, start, end, 5)
 	cache.readErr = errors.New("private Redis read error")
 	check(alice, start, end, 6)
