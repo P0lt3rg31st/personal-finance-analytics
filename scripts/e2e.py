@@ -216,6 +216,10 @@ class API:
                 and type(row.get("limit_minor")) is int for row in rows)
                 and result == {"budgets": expected}, "unexpected budget list or ownership")
 
+    def transactions(self, token, expected, query="", headers=None):
+        require(self.request("GET", "/api/transactions" + query, 200, token=token, headers=headers)
+                == {"transactions": expected}, "unexpected transactions or ownership")
+
 
 def auth_cases(api):
     alice, bob = api.register(" Alice@example.test "), api.register("bob@example.test")
@@ -270,6 +274,20 @@ def budget_cases(api, alice_token, bob_token, bob):
     return updated, other
 
 
+def check_transaction_rows(stack, expenses_by_user):
+    result = stack.compose(
+        "exec", "-T", "postgres", "psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1",
+        "-U", "finance_e2e", "-d", "finance_e2e", "-c",
+        "SELECT user_id, id, amount_minor, category, to_char(date, 'YYYY-MM-DD') FROM transactions",
+    )
+    expected = [
+        f"{owner}|{row['id']}|{row['amount_minor']}|{row['category']}|{row['date']}"
+        for owner, rows in expenses_by_user.items()
+        for row in rows
+    ]
+    require(sorted(result.splitlines()) == sorted(expected), "unexpected stored transaction rows")
+
+
 def transaction_cases(api, alice, bob, alice_token, bob_token):
     path = "/api/transactions"
 
@@ -288,26 +306,10 @@ def transaction_cases(api, alice, bob, alice_token, bob_token):
                 and datetime.datetime.fromisoformat(row["created_at"]).tzinfo,
                 "unexpected transaction representation")
 
-    def expect_list(token, rows, query="", headers=None):
-        require(api.request("GET", path + query, 200, token=token, headers=headers)
-                == {"transactions": rows}, "unexpected transactions or ownership")
-
-    def check_database(owned_rows):
-        result = api.stack.compose(
-            "exec", "-T", "postgres", "psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1",
-            "-U", "finance_e2e", "-d", "finance_e2e", "-c",
-            "SELECT user_id, id, amount_minor, category, to_char(date, 'YYYY-MM-DD') FROM transactions",
-        )
-        expected = [
-            f"{owner}|{row['id']}|{row['amount_minor']}|{row['category']}|{row['date']}"
-            for owner, row in owned_rows
-        ]
-        require(sorted(result.splitlines()) == sorted(expected), "unexpected stored transaction rows")
-
     for method in ("GET", "POST"):
         api.request(method, path, 401, error_code="UNAUTHENTICATED")
         api.request(method, path, 401, token="invalid", error_code="UNAUTHENTICATED")
-    expect_list(alice_token, [])
+    api.transactions(alice_token, [])
     valid = {"amount_minor": 1, "category": "travel", "date": "2024-02-29"}
     for override, code in (
         ({"amount_minor": 0}, "INVALID_AMOUNT_MINOR"),
@@ -323,19 +325,19 @@ def transaction_cases(api, alice, bob, alice_token, bob_token):
         ({"user_id": bob}, "INVALID_JSON"),
     ):
         api.request("POST", path, 400, token=alice_token, body={**valid, **override}, error_code=code)
-    check_database([])
+    check_transaction_rows(api.stack, {})
 
     leap = create(alice_token, 1, " Travel ", "2024-02-29")
     check_expense(leap, 1, "travel", "2024-02-29")
     march = create(alice_token, MAX_MINOR, "TRAVEL", "2024-03-01", description="Поездка")
     check_expense(march, MAX_MINOR, "travel", "2024-03-01", "Поездка")
     foreign = create(bob_token, 1, "Travel", "2024-02-29")
-    expect_list(alice_token, [leap, march], headers={"X-User-ID": bob})
-    expect_list(alice_token, [march], "?from=2024-03-01")
-    expect_list(alice_token, [leap], "?to=2024-02-29")
-    expect_list(alice_token, [leap], "?from=2024-02-29&to=2024-02-29")
-    expect_list(alice_token, [], "?to=2024-02-28")
-    expect_list(bob_token, [foreign])
+    api.transactions(alice_token, [leap, march], headers={"X-User-ID": bob})
+    api.transactions(alice_token, [march], "?from=2024-03-01")
+    api.transactions(alice_token, [leap], "?to=2024-02-29")
+    api.transactions(alice_token, [leap], "?from=2024-02-29&to=2024-02-29")
+    api.transactions(alice_token, [], "?to=2024-02-28")
+    api.transactions(bob_token, [foreign])
     for query in ("?from=2024-03-01&to=2024-02-29", "?from=2024-02-30", "?to=", f"?user_id={bob}"):
         api.request("GET", path + query, 400, token=alice_token, error_code="INVALID_PERIOD")
 
@@ -347,13 +349,13 @@ def transaction_cases(api, alice, bob, alice_token, bob_token):
     create(alice_token, 1, "monthly", "2024-02-29", 409)
     december = create(alice_token, 100, "monthly", "2023-12-31")
     other_monthly = create(bob_token, 101, "monthly", "2024-02-29")
-    api.save_budget(alice_token, 200, "monthly", 99)
+    monthly = api.save_budget(alice_token, 200, "monthly", 99)
     create(alice_token, 1, "monthly", "2024-02-29", 409)
     unordered = api.request("GET", path + "?from=2024-02-29&to=2024-02-29", 200, token=alice_token)
     require(sorted(row["id"] for row in unordered["transactions"]) == sorted([february["id"], leap["id"]]),
             "budget change or rejection altered February history")
 
-    api.save_budget(alice_token, 201, "race", 100)
+    race = api.save_budget(alice_token, 201, "race", 100)
     start = threading.Barrier(2, timeout=10)
 
     def concurrent_expense():
@@ -369,10 +371,17 @@ def transaction_cases(api, alice, bob, alice_token, bob_token):
             and rejected[0]["error"] == {"code": "BUDGET_EXCEEDED", "message": "Budget limit exceeded"},
             "expected one successful expense and one budget rejection")
     check_expense(accepted[0], 60, "race", "2024-04-01")
-    expect_list(alice_token, accepted, "?from=2024-04-01")
-    check_database([(alice, row) for row in (leap, march, january, february, older, december, *accepted)]
-                   + [(bob, foreign), (bob, other_monthly)])
+    api.transactions(alice_token, accepted, "?from=2024-04-01")
+    expenses_by_user = {
+        alice: [december, january, older, leap, february, march, *accepted],
+        bob: [foreign, other_monthly],
+    }
+    # Equal expense dates are ordered by creation time and then UUID by the API.
+    for rows in expenses_by_user.values():
+        rows.sort(key=lambda row: (row["date"], datetime.datetime.fromisoformat(row["created_at"]), row["id"]))
+    check_transaction_rows(api.stack, expenses_by_user)
     print("Transactions, period, isolation, monthly budget and concurrent PostgreSQL writes passed", flush=True)
+    return [monthly, race], expenses_by_user
 
 
 def set_auth_ttl(stack, ttl):
@@ -419,13 +428,20 @@ def run_e2e(stack):
     api.request("GET", "/ping", 200, media="text/plain")
     print("Compose healthy and Gateway /ping passed", flush=True)
     alice, bob, alice_token, bob_token = auth_cases(api)
-    updated, other = budget_cases(api, alice_token, bob_token, bob)
-    transaction_cases(api, alice, bob, alice_token, bob_token)
+    alice_food, bob_food = budget_cases(api, alice_token, bob_token, bob)
+    extra_budgets, expenses_by_user = transaction_cases(api, alice, bob, alice_token, bob_token)
     stack.compose("restart", "postgres")
     stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "postgres")
-    api.budgets(api.login("alice@example.test"), [updated])
-    api.budgets(api.login("bob@example.test"), [other])
-    print("Accounts and budgets persisted after PostgreSQL restart", flush=True)
+    for email, user, other, budgets in (
+        ("alice@example.test", alice, bob, [alice_food, *extra_budgets]),
+        ("bob@example.test", bob, alice, [bob_food]),
+    ):
+        token = api.login(email)
+        api.identity(token, user, spoof=other)
+        api.budgets(token, sorted(budgets, key=lambda row: row["category"]), spoof=other)
+        api.transactions(token, expenses_by_user[user], headers={"X-User-ID": other})
+    check_transaction_rows(stack, expenses_by_user)
+    print("Accounts, budgets and transactions persisted after PostgreSQL restart", flush=True)
     stack.check_secret_logs()
     jwt_expiration(stack, api, alice)
 
