@@ -52,7 +52,10 @@ services:
       context: .
       args:
         SERVICE: ledger
-    environment: *postgres-client
+    environment:
+      <<: *postgres-client
+      REDIS_ADDR: ${REDIS_ADDR:-redis:6379}
+      REPORT_CACHE_TTL: ${REPORT_CACHE_TTL:-60s}
     depends_on:
       migrate:
         condition: service_completed_successfully

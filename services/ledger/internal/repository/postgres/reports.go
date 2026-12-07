@@ -12,7 +12,16 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var _ usecase.ReportReader = (*Repository)(nil)
+var _ usecase.VersionedReportReader = (*Repository)(nil)
+
+func (r *Repository) ReportVersion(ctx context.Context, userID string) (int64, error) {
+	const query = `SELECT COALESCE((SELECT report_version FROM users WHERE id = $1), 0)`
+	var version int64
+	if err := r.pool.QueryRow(ctx, query, userID).Scan(&version); err != nil {
+		return 0, fmt.Errorf("read report version: %w", err)
+	}
+	return version, nil
+}
 
 func (r *Repository) CategorySpending(ctx context.Context, userID string, from, to time.Time) ([]domain.CategorySpending, error) {
 	// Use one snapshot for spending and budgets. SUM(bigint) accumulates in

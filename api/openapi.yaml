@@ -334,6 +334,10 @@ paths:
         of calendar months touched by the range. Each partial month counts as a full month.
         Usage is the expense divided by the applicable limit, multiplied by 100.
         Usage can exceed 100 percent after a budget is lowered.
+        Ledger caches reports in Redis by authenticated user and date range.
+        The configured TTL defaults to 60 seconds. Committed budget and expense
+        writes invalidate that user's cached reports. If Redis is unavailable,
+        Ledger builds the report from PostgreSQL.
       security:
         - bearerAuth: []
       parameters:

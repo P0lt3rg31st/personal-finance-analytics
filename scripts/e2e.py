@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise Gateway, Auth, Ledger and PostgreSQL in an isolated Compose project."""
+"""Exercise Gateway, Auth, Ledger, PostgreSQL and Redis in an isolated Compose project."""
 
 import base64
 from concurrent.futures import ThreadPoolExecutor
@@ -43,6 +43,8 @@ class Stack:
             "POSTGRES_PASSWORD": secrets.token_hex(24),
             "JWT_SECRET": secrets.token_hex(32),
             "JWT_TTL": "1h",
+            "REDIS_ADDR": "redis:6379",
+            "REPORT_CACHE_TTL": "10s",
         }
         self.password = secrets.token_hex(16)
         self.sensitive = [config["JWT_SECRET"], config["POSTGRES_PASSWORD"], self.password]
@@ -435,6 +437,110 @@ def report_cases(api, alice_token, bob_token, bob):
     print("Report totals, inclusive periods, budget usage, overflow and JWT isolation passed", flush=True)
 
 
+def report_cache_cases(stack, api):
+    alice_email, bob_email = "cache-alice@example.test", "cache-bob@example.test"
+    alice = api.register(alice_email)
+    bob = api.register(bob_email)
+    alice_token, bob_token = api.login(alice_email), api.login(bob_email)
+    api.save_budget(alice_token, 201, "food", 100000)
+    api.save_budget(bob_token, 201, "food", 200000)
+    feb, mar = ("2024-02-01", "2024-02-29"), ("2024-03-01", "2024-03-31")
+
+    def summary(token, period):
+        start, end = period
+        return api.request("GET", f"/api/reports/summary?from={start}&to={end}", 200, token=token)
+
+    def check(token, period, total, limit, usage):
+        require(summary(token, period) == {"total_minor": total, "categories": [
+            {"category": "food", "spent_minor": total, "limit_minor": limit, "usage_percent": usage},
+        ]}, "cache scenario returned the wrong report")
+
+    def redis(*args):
+        return stack.compose("exec", "-T", "redis", "redis-cli", "--raw", *args).strip()
+
+    def redis_keys(user, period):
+        start, end = period
+        return redis("--scan", "--pattern", f"report:summary:v1:{user}:{start}:{end}:*").splitlines()
+
+    def events():
+        logs = stack.compose("logs", "--no-color", "ledger")
+        return re.findall(r"report cache (?:hit|miss|unavailable)", logs)
+
+    def expense(amount, date):
+        api.request("POST", "/api/transactions", 201, token=alice_token,
+                    body={"amount_minor": amount, "category": "food", "date": date})
+
+    baseline = len(events())
+    require(not redis_keys(alice, feb), "unexpected cache entry before first request")
+    check(alice_token, feb, 0, 100000, 0)
+    check(alice_token, feb, 0, 100000, 0)
+    keys = redis_keys(alice, feb)
+    require(len(keys) == 1, "first report did not create a Redis key")
+    key = keys[0]
+    require(0 < int(redis("PTTL", key)) <= 10000, "Redis expiration does not match configured TTL")
+    check(bob_token, feb, 0, 200000, 0)
+    check(alice_token, mar, 0, 100000, 0)
+    require(len(redis_keys(bob, feb)) == 1 and len(redis_keys(alice, mar)) == 1,
+            "missing separate keys for a different user or period")
+    require(events()[baseline:] == [
+        "report cache miss", "report cache hit", "report cache miss", "report cache miss",
+    ], "missing expected hit/miss sequence")
+
+    deadline = time.monotonic() + 12
+    while redis("EXISTS", key) != "0":
+        require(time.monotonic() < deadline, "report cache TTL did not expire")
+        time.sleep(0.15)
+    check(alice_token, feb, 0, 100000, 0)
+    require(events()[-1] == "report cache miss" and int(redis("PTTL", key)) > 0,
+            "expired report was not regenerated")
+
+    # Refresh both periods and the second user's cache before the budget change.
+    check(alice_token, mar, 0, 100000, 0)
+    check(bob_token, feb, 0, 200000, 0)
+    api.save_budget(alice_token, 200, "food", 125000)
+    check(alice_token, feb, 0, 125000, 0)
+    check(alice_token, mar, 0, 125000, 0)
+    check(bob_token, feb, 0, 200000, 0)
+    require(events()[-3:] == ["report cache miss", "report cache miss", "report cache hit"],
+            "budget change did not invalidate exactly the affected user's reports")
+
+    barrier = threading.Barrier(5, timeout=10)
+
+    def concurrent_read():
+        barrier.wait()
+        result = summary(alice_token, feb)
+        require(result["total_minor"] in (0, 25000), "unexpected total during concurrent write")
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        readers = [executor.submit(concurrent_read) for _ in range(4)]
+        barrier.wait()
+        expense(25000, feb[0])
+        for reader in readers:
+            reader.result()
+    check(alice_token, feb, 25000, 125000, 20)
+    check(alice_token, mar, 0, 125000, 0)
+    check(bob_token, feb, 0, 200000, 0)
+
+    # Keep the current entry alive through the outage and verify it still
+    # exists on recovery, so a false hit could return stale data.
+    current_key = max(redis_keys(alice, feb), key=lambda value: int(value.rsplit(":", 1)[1]))
+    require(redis("PEXPIRE", current_key, "180000") == "1" and redis("SAVE") == "OK",
+            "failed to preserve stale cache entry for the outage scenario")
+    stack.compose("stop", "redis")
+    check(alice_token, feb, 25000, 125000, 20)
+    expense(25000, feb[0])
+    check(alice_token, feb, 50000, 125000, 40)
+    require(events()[-2:] == ["report cache unavailable", "report cache unavailable"],
+            "Redis outage did not exercise report fallback")
+    stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "redis")
+    require(redis("EXISTS", current_key) == "1", "stale entry did not survive Redis restart")
+    check(alice_token, feb, 50000, 125000, 40)
+    check(alice_token, feb, 50000, 125000, 40)
+    require(events()[-2:] == ["report cache miss", "report cache hit"],
+            "Redis recovery did not populate and reuse the fresh report")
+    print("Redis hit/miss, TTL, isolation, invalidation, concurrent writes and outage recovery passed", flush=True)
+
+
 def set_auth_ttl(stack, ttl):
     stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "auth",
                   env={"JWT_TTL": ttl} if ttl else None)
@@ -496,6 +602,7 @@ def run_e2e(stack):
         api.transactions(token, expenses_by_user[user], headers={"X-User-ID": other})
     check_transaction_rows(stack, expenses_by_user)
     print("Accounts, budgets and transactions persisted after PostgreSQL restart", flush=True)
+    report_cache_cases(stack, api)
     stack.check_secret_logs()
     jwt_expiration(stack, api, alice)
 
