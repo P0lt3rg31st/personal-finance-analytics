@@ -1,6 +1,6 @@
 # personal-finance-analytics
 
-Микросервисная система аналитики личных трат. Этап 01 включает три Go-приложения и окружение для локальной разработки.
+Микросервисная система аналитики личных трат. Gateway обслуживает HTTP, Auth и Ledger предоставляют внутренние gRPC-контракты.
 
 ## Локальный запуск
 
@@ -19,14 +19,30 @@ curl -i http://localhost:8080/ping
 
 ## Приложения и тесты
 
-Точки входа находятся в `services/gateway/cmd`, `services/auth/cmd` и `services/ledger/cmd`. Общий HTTP-сервер с маршрутом `/ping` находится в `internal/httpserver`. На этом этапе Auth и Ledger предоставляют проверку доступности. PostgreSQL и Redis запускаются как самостоятельные компоненты окружения.
+Точки входа находятся в `services/gateway/cmd`, `services/auth/cmd` и `services/ledger/cmd`. Gateway при запуске проверяет состояние обоих gRPC-сервисов. Каждый вызов из Gateway ограничен тремя секундами и учитывает более ранний дедлайн вызывающего кода. После запуска `/ping` проверяет доступность самого Gateway.
+
+Прикладные RPC возвращают `Unimplemented`. Из HTTP-маршрутов доступен `GET /ping`. PostgreSQL и Redis запускаются как самостоятельные компоненты окружения. Compose публикует только HTTP-порт Gateway. В учебном окружении сервисы используют gRPC без TLS внутри сети Compose, а контракт Ledger предполагает, что Gateway передаёт идентификатор аутентифицированного пользователя.
+
+Для запуска без Docker выполните команды в трёх терминалах.
 
 ```sh
-go test ./...
+GRPC_ADDR=127.0.0.1:50051 go run ./services/auth/cmd
+GRPC_ADDR=127.0.0.1:50052 go run ./services/ledger/cmd
 HTTP_ADDR=127.0.0.1:8080 go run ./services/gateway/cmd
 ```
 
-При отдельном запуске адрес HTTP-сервера задаётся переменной `HTTP_ADDR`. Порты по умолчанию для Gateway, Auth и Ledger составляют 8080, 8081 и 8082 соответственно.
+При отдельном запуске Gateway подключается к `127.0.0.1:50051` и `127.0.0.1:50052` по умолчанию. Адреса можно переопределить через `AUTH_GRPC_ADDR` и `LEDGER_GRPC_ADDR`.
+
+## Protobuf
+
+Исходные контракты находятся в `api/proto`, сгенерированные файлы Go — в `api/gen`. Для повторной генерации нужны `make`, Go и `protoc` версии 36.1 со стандартными include-файлами. Команда устанавливает закреплённые версии плагинов во временный каталог.
+
+```sh
+make generate-proto
+go test ./...
+```
+
+`go test ./services/gateway/internal/grpcclient -run TestGRPCSmoke -v` проверяет обращение к Auth и Ledger через реальные локальные TCP-соединения. При запуске Compose состояние gRPC-серверов проверяют healthchecks, а Gateway выполняет собственную проверку через свои gRPC-подключения.
 
 ## Continuous Integration
 

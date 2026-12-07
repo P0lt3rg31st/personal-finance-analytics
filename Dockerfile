@@ -1,7 +1,9 @@
 FROM golang:1.27.3-alpine3.24 AS build
 WORKDIR /src
 ENV GOTOOLCHAIN=local
-COPY go.mod ./
+COPY go.mod go.sum ./
+RUN go mod download
+COPY api/gen ./api/gen
 COPY internal ./internal
 COPY services ./services
 
