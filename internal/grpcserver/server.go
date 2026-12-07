@@ -17,7 +17,7 @@ import (
 )
 
 // Run serves the registered RPCs or probes the running server in healthcheck mode.
-func Run(defaultAddr string, register func(*grpc.Server)) error {
+func Run(defaultAddr string, ready func(context.Context) error, register func(*grpc.Server)) error {
 	addr := os.Getenv("GRPC_ADDR")
 	if addr == "" {
 		addr = defaultAddr
@@ -28,6 +28,9 @@ func Run(defaultAddr string, register func(*grpc.Server)) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := ready(ctx); err != nil {
+		return err
+	}
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {

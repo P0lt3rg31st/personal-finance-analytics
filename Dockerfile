@@ -5,10 +5,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY api/gen ./api/gen
 COPY internal ./internal
+COPY migrations ./migrations
 COPY services ./services
 
 ARG SERVICE
-RUN CGO_ENABLED=0 go build -trimpath -o /out/service "./services/${SERVICE}/cmd"
+ARG PACKAGE
+RUN CGO_ENABLED=0 go build -trimpath -o /out/service "${PACKAGE:-./services/${SERVICE}/cmd}"
 
 FROM alpine:3.24.4
 COPY --from=build /out/service /usr/local/bin/service

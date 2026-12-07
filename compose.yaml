@@ -3,6 +3,13 @@ x-healthcheck: &healthcheck
   timeout: 3s
   retries: 10
 
+x-postgres-client: &postgres-client
+  PGHOST: postgres
+  PGDATABASE: ${POSTGRES_DB:-finance}
+  PGUSER: ${POSTGRES_USER:-finance}
+  PGPASSWORD: ${POSTGRES_PASSWORD:-finance_local}
+  PGSSLMODE: disable
+
 services:
   gateway:
     build:
@@ -28,6 +35,10 @@ services:
       context: .
       args:
         SERVICE: auth
+    environment: *postgres-client
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *healthcheck
       test: ["CMD", "/usr/local/bin/service", "healthcheck"]
@@ -37,9 +48,23 @@ services:
       context: .
       args:
         SERVICE: ledger
+    environment: *postgres-client
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     healthcheck:
       <<: *healthcheck
       test: ["CMD", "/usr/local/bin/service", "healthcheck"]
+
+  migrate:
+    build:
+      context: .
+      args:
+        PACKAGE: ./migrations/cmd
+    environment: *postgres-client
+    depends_on:
+      postgres:
+        condition: service_healthy
 
   postgres:
     image: postgres:17.12-alpine3.24
