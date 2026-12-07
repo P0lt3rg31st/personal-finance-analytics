@@ -19,6 +19,7 @@ func TestWriteGRPC(t *testing.T) {
 		reason     string
 		httpStatus int
 		publicCode string
+		message    string
 	}{
 		{name: "invalid argument", code: codes.InvalidArgument, httpStatus: 400, publicCode: "INVALID_ARGUMENT"},
 		{name: "unauthenticated", code: codes.Unauthenticated, httpStatus: 401, publicCode: "UNAUTHENTICATED"},
@@ -26,7 +27,7 @@ func TestWriteGRPC(t *testing.T) {
 		{name: "not found", code: codes.NotFound, httpStatus: 404, publicCode: "NOT_FOUND"},
 		{name: "already exists", code: codes.AlreadyExists, httpStatus: 409, publicCode: "ALREADY_EXISTS"},
 		{name: "failed precondition", code: codes.FailedPrecondition, httpStatus: 409, publicCode: "FAILED_PRECONDITION"},
-		{name: "budget exceeded", code: codes.FailedPrecondition, reason: "BUDGET_EXCEEDED", httpStatus: 409, publicCode: "BUDGET_EXCEEDED"},
+		{name: "budget exceeded", code: codes.FailedPrecondition, reason: "BUDGET_EXCEEDED", httpStatus: 409, publicCode: "BUDGET_EXCEEDED", message: "Budget limit exceeded"},
 		{name: "malformed reason", code: codes.InvalidArgument, reason: "private value", httpStatus: 400, publicCode: "INVALID_ARGUMENT"},
 		{name: "resource exhausted", code: codes.ResourceExhausted, httpStatus: 429, publicCode: "RESOURCE_EXHAUSTED"},
 		{name: "unavailable", code: codes.Unavailable, httpStatus: 503, publicCode: "UNAVAILABLE"},
@@ -62,7 +63,11 @@ func TestWriteGRPC(t *testing.T) {
 			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil {
 				t.Fatal(err)
 			}
-			want := apiError{Code: tc.publicCode, Message: http.StatusText(tc.httpStatus)}
+			message := tc.message
+			if message == "" {
+				message = http.StatusText(tc.httpStatus)
+			}
+			want := apiError{Code: tc.publicCode, Message: message}
 			if body.Error != want {
 				t.Errorf("API error = %+v, want %+v", body.Error, want)
 			}

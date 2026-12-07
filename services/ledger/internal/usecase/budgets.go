@@ -30,12 +30,9 @@ func (b *Budgets) Upsert(ctx context.Context, userID, category string, limitMino
 	if !validUserID(userID) {
 		return domain.Budget{}, false, ErrInvalidUserID
 	}
-	if !utf8.ValidString(category) || strings.ContainsRune(category, 0) {
-		return domain.Budget{}, false, ErrInvalidCategory
-	}
-	category = strings.ToLower(strings.TrimSpace(category))
-	if category == "" || utf8.RuneCountInString(category) > 100 {
-		return domain.Budget{}, false, ErrInvalidCategory
+	category, err := normalizeCategory(category)
+	if err != nil {
+		return domain.Budget{}, false, err
 	}
 	if limitMinor <= 0 {
 		return domain.Budget{}, false, ErrInvalidLimitMinor
@@ -43,7 +40,7 @@ func (b *Budgets) Upsert(ctx context.Context, userID, category string, limitMino
 
 	var budget domain.Budget
 	var created bool
-	err := b.transactor.WithinTransaction(ctx, func(writer TransactionWriter) error {
+	err = b.transactor.WithinTransaction(ctx, func(writer TransactionWriter) error {
 		var err error
 		budget, created, err = writer.UpsertBudget(ctx, userID, category, limitMinor)
 		return err
@@ -63,4 +60,15 @@ func (b *Budgets) List(ctx context.Context, userID string) ([]domain.Budget, err
 
 func validUserID(userID string) bool {
 	return userIDPattern.MatchString(userID) && userID != "00000000-0000-0000-0000-000000000000"
+}
+
+func normalizeCategory(category string) (string, error) {
+	if !utf8.ValidString(category) || strings.ContainsRune(category, 0) {
+		return "", ErrInvalidCategory
+	}
+	category = strings.ToLower(strings.TrimSpace(category))
+	if category == "" || utf8.RuneCountInString(category) > 100 {
+		return "", ErrInvalidCategory
+	}
+	return category, nil
 }

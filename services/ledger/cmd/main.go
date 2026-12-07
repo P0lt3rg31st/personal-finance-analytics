@@ -34,6 +34,7 @@ func run() error {
 	}, func(server *grpc.Server) {
 		repo := repository.New(pool)
 		budgets := usecase.NewBudgets(repo, repo)
-		ledgerv1.RegisterLedgerServiceServer(server, transport.NewLedgerServer(budgets))
+		transactions := usecase.NewTransactions(repo, repo)
+		ledgerv1.RegisterLedgerServiceServer(server, transport.NewLedgerServer(budgets, transactions))
 	})
 }

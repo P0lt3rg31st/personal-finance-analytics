@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/P0lt3rg31st/personal-finance-analytics/services/ledger/internal/domain"
 	"github.com/P0lt3rg31st/personal-finance-analytics/services/ledger/internal/usecase"
@@ -101,6 +102,23 @@ func scanBudget(row pgx.Row) (domain.Budget, error) {
 	var budget domain.Budget
 	err := row.Scan(&budget.UserID, &budget.Category, &budget.LimitMinor, &budget.CreatedAt, &budget.UpdatedAt)
 	return budget, err
+}
+
+func (w transactionWriter) ExceedsBudget(ctx context.Context, expense domain.Transaction, monthStart, nextMonth time.Time) (bool, error) {
+	// SUM(bigint) returns numeric. Keep the addition in numeric even if the
+	// existing expenses alone exceed MaxInt64 (possible without a budget).
+	const query = `SELECT COALESCE((
+		SELECT $3::bigint + COALESCE((
+			SELECT SUM(amount_minor) FROM transactions
+			WHERE user_id = $1 AND category = $2 AND date >= $4 AND date < $5
+		), 0) > limit_minor FROM budgets WHERE user_id = $1 AND category = $2
+	), false)`
+	var exceeds bool
+	err := w.tx.QueryRow(ctx, query, expense.UserID, expense.Category, expense.AmountMinor, monthStart, nextMonth).Scan(&exceeds)
+	if err != nil {
+		return false, fmt.Errorf("check monthly budget: %w", err)
+	}
+	return exceeds, nil
 }
 
 func (w transactionWriter) CreateTransaction(ctx context.Context, expense domain.Transaction) (domain.Transaction, error) {
