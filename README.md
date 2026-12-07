@@ -71,7 +71,6 @@ curl -i "$base/api/auth/login" -H 'Content-Type: application/json' \
 # Оба запроса возвращают 401 UNAUTHENTICATED.
 curl -i "$base/api/auth/me"
 curl -i "$base/api/auth/me" -H "Authorization: Bearer ${alice_token%.*}.AAAA"
-unset alice_token bob_token
 ```
 
 ## Управление бюджетами
@@ -104,14 +103,38 @@ curl -i "$base/api/transactions" -H "Authorization: Bearer $alice_token" \
   --data '{"amount_minor":35000,"category":"Food","date":"2024-02-29","description":"Продукты"}'
 curl -fsS "$base/api/transactions?from=2024-02-01&to=2024-02-29" \
   -H "Authorization: Bearer $alice_token"
+```
+
+## Отчёт о расходах
+
+`GET /api/reports/summary` требует Bearer JWT и два параметра `from` и `to` в формате `YYYY-MM-DD`. Обе даты включаются в период. Отсутствующие, повторные, неизвестные или некорректные параметры и `from > to` дают `400 INVALID_PERIOD`.
+
+`total_minor` показывает общий расход в копейках. Массив `categories` отсортирован по имени категории и содержит расходы и действующие бюджеты пользователя. Применимый `limit_minor` равен текущему месячному лимиту, умноженному на число календарных месяцев периода. Каждый затронутый месяц учитывается целиком. `usage_percent` равен расходу, делённому на применимый лимит и умноженному на 100. После снижения бюджета процент может превышать 100.
+
+У категории с бюджетом без расходов сумма и процент равны нулю. У категории без бюджета поля `limit_minor` и `usage_percent` равны `null`. Если у пользователя нет бюджетов и расходов в заданном периоде, ответ имеет вид `{"total_minor":0,"categories":[]}`. Если сумма или применимый лимит превышает диапазон `int64`, API возвращает `500 INTERNAL`.
+
+```sh
+curl -fsS "$base/api/reports/summary?from=2024-02-01&to=2024-02-29" \
+  -H "Authorization: Bearer $alice_token"
 unset alice_token bob_token
+```
+
+Ответ после примеров создания бюджета и транзакции выше.
+
+```json
+{
+  "total_minor": 35000,
+  "categories": [
+    {"category": "food", "spent_minor": 35000, "limit_minor": 125000, "usage_percent": 28}
+  ]
+}
 ```
 
 ## Приложения
 
 Точки входа находятся в `services/gateway/cmd`, `services/auth/cmd` и `services/ledger/cmd`. Gateway при запуске проверяет состояние обоих gRPC-сервисов. Каждый вызов из Gateway ограничен тремя секундами и учитывает более ранний дедлайн вызывающего кода. После запуска `/ping` проверяет доступность самого Gateway.
 
-Ledger обслуживает `UpsertBudget`, `ListBudgets`, `CreateTransaction` и `ListTransactions`. Остальные RPC Ledger пока возвращают `Unimplemented`. Compose публикует только HTTP-порт Gateway. В учебном окружении сервисы используют gRPC без TLS внутри сети Compose, а контракт Ledger предполагает, что Gateway передаёт идентификатор аутентифицированного пользователя.
+Ledger обслуживает `UpsertBudget`, `ListBudgets`, `CreateTransaction`, `ListTransactions` и `GetSummary`. Остальные RPC Ledger пока возвращают `Unimplemented`. Compose публикует только HTTP-порт Gateway. В учебном окружении сервисы используют gRPC без TLS внутри сети Compose, а контракт Ledger предполагает, что Gateway передаёт идентификатор аутентифицированного пользователя.
 
 Для запуска Go-процессов вне Compose используйте подготовленную локальную базу. В терминалах для миграций, Auth и Ledger задайте `PGHOST`, `PGDATABASE`, `PGUSER` и при необходимости `PGPORT`, `PGPASSWORD`, `PGSSLMODE`. В терминалах Auth и Gateway экспортируйте одинаковый `JWT_SECRET`. В терминале Auth можно также задать `JWT_TTL`. Сначала выполните `go run ./migrations/cmd`, затем запустите процессы в трёх терминалах.
 
@@ -141,8 +164,8 @@ go test ./...
 | Команда | Что проверяет | Требования |
 |---|---|---|
 | `make test` | Unit, HTTP, gRPC smoke, race detector, запись `cover.out` | Go и C-компилятор |
-| `make test-integration` | Все тесты с `integration` и race detector, включая Goose, репозитории, конкурентный upsert, месячные лимиты, откат вставки и общие SQL-блокировки | Go, C-компилятор и отдельная тестовая PostgreSQL |
-| `make test-e2e` | Полный Compose, HTTP-контракты Auth, Budget и Transactions, истечение JWT, изоляция, конкурентные расходы и сверка строк PostgreSQL, сохранность аккаунтов и бюджетов после перезапуска | Python 3.11+, Docker Engine и Docker Compose с `up --wait` |
+| `make test-integration` | Все тесты с `integration` и race detector, включая Goose, репозитории, конкурентный upsert, месячные лимиты, откат вставки, общие SQL-блокировки и агрегацию отчётов | Go, C-компилятор и отдельная тестовая PostgreSQL |
+| `make test-e2e` | Полный Compose, HTTP-контракты Auth, Budget, Transactions и Reports, истечение JWT, изоляция, конкурентные расходы и сверка строк PostgreSQL, сохранность аккаунтов, бюджетов и транзакций после перезапуска | Python 3.11+, Docker Engine и Docker Compose с `up --wait` |
 
 Для `make test-integration` задайте `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` и `PGSSLMODE` для выделенной тестовой PostgreSQL. Учётной записи нужно право создавать схемы. Тесты применяют миграции в собственных временных схемах и удаляют эти схемы при завершении. В CI сервис PostgreSQL и переменные подготавливаются автоматически.
 

@@ -20,6 +20,10 @@ type BudgetReader interface {
 	ListBudgets(ctx context.Context, userID string) ([]domain.Budget, error)
 }
 
+type ReportReader interface {
+	CategorySpending(ctx context.Context, userID string, from, to time.Time) ([]domain.CategorySpending, error)
+}
+
 // TransactionWriter is valid only during the callback passed to WithinTransaction.
 type TransactionWriter interface {
 	// LockCategory serializes writes for the same user and normalized category
