@@ -66,7 +66,18 @@ type transactionWriter struct {
 	tx pgx.Tx
 }
 
+func (w transactionWriter) LockCategory(ctx context.Context, userID, category string) error {
+	const query = `SELECT pg_advisory_xact_lock(hashtextextended(($1::text::uuid)::text || ':' || $2::text, 0))`
+	if _, err := w.tx.Exec(ctx, query, userID, category); err != nil {
+		return fmt.Errorf("lock budget category: %w", err)
+	}
+	return nil
+}
+
 func (w transactionWriter) UpsertBudget(ctx context.Context, userID, category string, limitMinor int64) (domain.Budget, bool, error) {
+	if err := w.LockCategory(ctx, userID, category); err != nil {
+		return domain.Budget{}, false, err
+	}
 	const insert = `INSERT INTO budgets (user_id, category, limit_minor) VALUES ($1, $2, $3)
 		ON CONFLICT (user_id, category) DO NOTHING RETURNING ` + budgetColumns
 	budget, err := scanBudget(w.tx.QueryRow(ctx, insert, userID, category, limitMinor))
@@ -77,7 +88,6 @@ func (w transactionWriter) UpsertBudget(ctx context.Context, userID, category st
 		return domain.Budget{}, false, fmt.Errorf("insert budget: %w", err)
 	}
 
-	// At READ COMMITTED this statement sees a concurrent insert that won the conflict.
 	const update = `UPDATE budgets SET limit_minor = $3, updated_at = GREATEST(updated_at, clock_timestamp())
 		WHERE user_id = $1 AND category = $2 RETURNING ` + budgetColumns
 	budget, err = scanBudget(w.tx.QueryRow(ctx, update, userID, category, limitMinor))
