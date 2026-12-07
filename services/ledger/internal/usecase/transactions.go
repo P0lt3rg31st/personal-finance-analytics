@@ -31,6 +31,14 @@ func (t *Transactions) Create(ctx context.Context, userID string, amount int64, 
 	if !validUserID(userID) {
 		return domain.Transaction{}, ErrInvalidUserID
 	}
+	expense, err := validateTransaction(userID, amount, category, description, date)
+	if err != nil {
+		return domain.Transaction{}, err
+	}
+	return t.createValidated(ctx, expense)
+}
+
+func validateTransaction(userID string, amount int64, category, description, date string) (domain.Transaction, error) {
 	if amount <= 0 {
 		return domain.Transaction{}, ErrInvalidAmount
 	}
@@ -45,11 +53,18 @@ func (t *Transactions) Create(ctx context.Context, userID string, amount int64, 
 	if err != nil {
 		return domain.Transaction{}, err
 	}
-	expense := domain.Transaction{UserID: userID, AmountMinor: amount, Category: category, Description: description, Date: day}
+	return domain.Transaction{UserID: userID, AmountMinor: amount, Category: category, Description: description, Date: day}, nil
+}
+
+func (t *Transactions) createValidated(ctx context.Context, expense domain.Transaction) (domain.Transaction, error) {
+	if err := ctx.Err(); err != nil {
+		return domain.Transaction{}, err
+	}
+	day := expense.Date
 	start := time.Date(day.Year(), day.Month(), 1, 0, 0, 0, 0, time.UTC)
 	var stored domain.Transaction
-	err = t.transactor.WithinTransaction(ctx, func(writer TransactionWriter) error {
-		if err := writer.LockCategory(ctx, userID, category); err != nil {
+	err := t.transactor.WithinTransaction(ctx, func(writer TransactionWriter) error {
+		if err := writer.LockCategory(ctx, expense.UserID, expense.Category); err != nil {
 			return err
 		}
 		exceeds, err := writer.ExceedsBudget(ctx, expense, start, start.AddDate(0, 1, 0))

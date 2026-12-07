@@ -46,6 +46,7 @@ func run() error {
 	authhttp.RegisterRoutes(mux, clients.Auth, tokens)
 	budgethttp.RegisterRoutes(mux, clients.Ledger, tokens)
 	transactionhttp.RegisterRoutes(mux, clients.Ledger, tokens)
+	transactionhttp.RegisterCSVRoutes(mux, clients.Ledger, tokens)
 	reporthttp.RegisterRoutes(mux, clients.Ledger, tokens)
 	return httpserver.Run("gateway", ":8080", mux)
 }

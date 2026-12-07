@@ -322,6 +322,139 @@ paths:
           $ref: '#/components/responses/LedgerUnavailable'
         '504':
           $ref: '#/components/responses/LedgerTimeout'
+  /api/transactions/export.csv:
+    get:
+      operationId: exportCSV
+      description: >
+        Download the current user's expenses as UTF-8 CSV. Both dates are inclusive
+        and independently optional. Unknown and duplicate query parameters are rejected.
+        Rows are ordered by date, creation time and ID. The header is present even
+        when there are no matching expenses. Other methods return 405 with Allow set to GET.
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: from
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - in: query
+          name: to
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+      responses:
+        '200':
+          description: UTF-8 CSV download with the header amount_minor,category,description,date
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+                example: 'attachment; filename="transactions.csv"'
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: |
+                amount_minor,category,description,date
+                12500,еда,"Чай, ""чёрный""",2024-02-29
+        '400':
+          description: Invalid query or date range (INVALID_PERIOD)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/BearerUnauthorized'
+        '429':
+          $ref: '#/components/responses/LedgerResourceLimit'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
+        '504':
+          $ref: '#/components/responses/LedgerTimeout'
+  /api/transactions/import.csv:
+    post:
+      operationId: importCSV
+      description: >
+        Upload one UTF-8 CSV file for the authenticated user. The required header is
+        amount_minor,category,description,date. A UTF-8 BOM is accepted. Blank lines
+        outside quoted fields are ignored. A header-only file returns zero counts.
+        The file must be structurally readable before any record is saved. Invalid
+        fields, an incorrect column count and budget violations reject individual
+        records. Each accepted record is saved atomically in input order and
+        invalidates the user's cached reports. Already committed records remain if
+        the request is canceled or an infrastructure error interrupts the import.
+        Uploading the same file again can create additional expenses.
+        Other methods return 405 with Allow set to POST.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        description: One file of up to 1048576 bytes and 1000 data records. The entire multipart body is capped at 1114112 bytes.
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+            encoding:
+              file:
+                contentType: text/csv
+      responses:
+        '200':
+          description: Import summary, including partial success and files with all records rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CSVImportResult'
+              example:
+                total: 2
+                imported: 1
+                rejected: 1
+                errors:
+                  - record: 3
+                    code: BUDGET_EXCEEDED
+                    message: Budget limit exceeded
+        '400':
+          description: Invalid multipart request, CSV header, encoding or quoting (INVALID_MULTIPART, INVALID_CSV_HEADER, INVALID_CSV)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/BearerUnauthorized'
+        '413':
+          description: File or multipart body exceeds its byte limit (CSV_TOO_LARGE, BODY_TOO_LARGE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '415':
+          description: Expected multipart/form-data (UNSUPPORTED_MEDIA_TYPE)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '429':
+          description: CSV record limit or Ledger resource limit (CSV_TOO_MANY_RECORDS, RESOURCE_EXHAUSTED)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
+        '504':
+          $ref: '#/components/responses/LedgerTimeout'
   /api/reports/summary:
     get:
       operationId: getSummary
@@ -452,6 +585,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/Error'
+    LedgerResourceLimit:
+      description: Ledger resource limit exceeded (RESOURCE_EXHAUSTED)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
     LedgerUnavailable:
       description: Ledger service is unavailable (UNAVAILABLE)
       content:
@@ -465,6 +604,40 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    CSVImportResult:
+      type: object
+      required: [total, imported, rejected, errors]
+      properties:
+        total:
+          type: integer
+          minimum: 0
+          maximum: 1000
+          description: Count of data records, including rejected records.
+        imported:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        rejected:
+          type: integer
+          minimum: 0
+          maximum: 1000
+        errors:
+          type: array
+          description: One error per rejected record, ordered by record number.
+          items:
+            type: object
+            required: [record, code, message]
+            properties:
+              record:
+                type: integer
+                minimum: 2
+                maximum: 1001
+                description: One-based logical CSV record number. The header is record 1. A quoted multi-line record has one number.
+              code:
+                type: string
+                enum: [INVALID_CSV_COLUMNS, INVALID_AMOUNT_MINOR, INVALID_CATEGORY, INVALID_DESCRIPTION, INVALID_DATE, BUDGET_EXCEEDED]
+              message:
+                type: string
     ReportSummary:
       type: object
       required: [total_minor, categories]
