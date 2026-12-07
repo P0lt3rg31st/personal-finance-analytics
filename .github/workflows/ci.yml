@@ -45,6 +45,15 @@ jobs:
       - name: Test with race detection and coverage
         run: make test
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Test Google Apps Script with service doubles
+        run: node google-sheets/Code.test.cjs
+
       - name: Upload coverage report
         uses: actions/upload-artifact@v7.0.2
         with:
