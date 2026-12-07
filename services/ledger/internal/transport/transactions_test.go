@@ -49,7 +49,7 @@ func TestTransactionRPCs(t *testing.T) {
 		{"budget exceeded", 1, "2024-02-29", true, codes.FailedPrecondition, "BUDGET_EXCEEDED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server := NewLedgerServer(nil, usecase.NewTransactions(nil, transactionRepo{exceeds: tc.exceeds}))
+			server := NewLedgerServer(nil, usecase.NewTransactions(nil, transactionRepo{exceeds: tc.exceeds}), nil)
 			result, err := server.CreateTransaction(t.Context(), &ledgerv1.CreateTransactionRequest{
 				UserId: budgetUser, AmountMinor: tc.amount, Category: " Food ", Date: tc.date, Description: "Lunch",
 			})

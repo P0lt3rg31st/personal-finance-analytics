@@ -72,22 +72,30 @@ func (t *Transactions) List(ctx context.Context, userID string, from, to *string
 	if !validUserID(userID) {
 		return nil, ErrInvalidUserID
 	}
+	period, err := parsePeriod(from, to)
+	if err != nil {
+		return nil, err
+	}
+	return t.reader.ListTransactions(ctx, userID, period)
+}
+
+func parsePeriod(from, to *string) (domain.DateRange, error) {
 	var period domain.DateRange
 	if from != nil {
 		start, err := parseDate(*from)
 		if err != nil {
-			return nil, ErrInvalidPeriod
+			return domain.DateRange{}, ErrInvalidPeriod
 		}
 		period.From = &start
 	}
 	if to != nil {
 		end, err := parseDate(*to)
 		if err != nil || period.From != nil && end.Before(*period.From) {
-			return nil, ErrInvalidPeriod
+			return domain.DateRange{}, ErrInvalidPeriod
 		}
 		period.To = &end
 	}
-	return t.reader.ListTransactions(ctx, userID, period)
+	return period, nil
 }
 
 func parseDate(value string) (time.Time, error) {

@@ -35,6 +35,7 @@ func run() error {
 		repo := repository.New(pool)
 		budgets := usecase.NewBudgets(repo, repo)
 		transactions := usecase.NewTransactions(repo, repo)
-		ledgerv1.RegisterLedgerServiceServer(server, transport.NewLedgerServer(budgets, transactions))
+		reports := usecase.NewReports(repo)
+		ledgerv1.RegisterLedgerServiceServer(server, transport.NewLedgerServer(budgets, transactions, reports))
 	})
 }

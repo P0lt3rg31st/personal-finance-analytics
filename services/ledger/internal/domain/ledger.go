@@ -24,3 +24,21 @@ type DateRange struct {
 	From *time.Time
 	To   *time.Time
 }
+
+type CategorySpending struct {
+	Category          string
+	SpentMinor        int64
+	MonthlyLimitMinor *int64
+}
+
+type CategorySummary struct {
+	Category     string
+	SpentMinor   int64
+	LimitMinor   *int64
+	UsagePercent *float64
+}
+
+type Summary struct {
+	TotalMinor int64
+	Categories []CategorySummary
+}

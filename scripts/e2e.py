@@ -384,6 +384,57 @@ def transaction_cases(api, alice, bob, alice_token, bob_token):
     return [monthly, race], expenses_by_user
 
 
+def report_cases(api, alice_token, bob_token, bob):
+    path = "/api/reports/summary"
+
+    def check(token, start, end, total, categories, headers=None):
+        result = api.request("GET", f"{path}?from={start}&to={end}", 200, token=token, headers=headers)
+        rows = result.get("categories")
+        require(set(result) == {"total_minor", "categories"}
+                and type(result["total_minor"]) is int and result["total_minor"] == total
+                and isinstance(rows, list) and len(rows) == len(categories),
+                "unexpected report total or category count")
+        for row, (name, spent, limit, usage) in zip(rows, categories):
+            require(set(row) == {"category", "spent_minor", "limit_minor", "usage_percent"}
+                    and type(row["spent_minor"]) is int
+                    and (row["category"], row["spent_minor"], row["limit_minor"]) == (name, spent, limit)
+                    and (row["limit_minor"] is None if limit is None else type(row["limit_minor"]) is int),
+                    "unexpected report category, order or amounts")
+            percent = row["usage_percent"]
+            require(percent is None if usage is None else
+                    type(percent) in (int, float) and abs(percent - usage) < 1e-9,
+                    "unexpected budget usage percentage")
+
+    # Reuse transactions and budgets from the earlier scenarios, including Alice's MaxInt64 food limit.
+    query = "?from=2024-02-01&to=2024-02-29"
+    for token in (None, "invalid"):
+        api.request("GET", path + query, 401, token=token, error_code="UNAUTHENTICATED")
+    for invalid in (
+        "", "?from=2024-02-01", "?from=&to=2024-02-29", "?from=2024-02-01&to=2024-02-30",
+        "?from=2024-03-01&to=2024-02-29", query + "&to=2024-02-29", query + f"&user_id={bob}",
+    ):
+        api.request("GET", path + invalid, 400, token=alice_token, error_code="INVALID_PERIOD")
+
+    check(alice_token, "2024-02-01", "2024-02-29", 101, [
+        ("food", 0, MAX_MINOR, 0), ("monthly", 100, 99, 100 / 99 * 100),
+        ("race", 0, 100, 0), ("travel", 1, None, None),
+    ], headers={"X-User-ID": bob})
+    check(bob_token, "2024-01-31", "2024-02-29", 102, [
+        ("food", 0, 25000, 0), ("monthly", 101, None, None), ("travel", 1, None, None),
+    ])
+    check(alice_token, "2024-03-01", "2024-03-01", MAX_MINOR, [
+        ("food", 0, MAX_MINOR, 0), ("monthly", 0, 99, 0),
+        ("race", 0, 100, 0), ("travel", MAX_MINOR, None, None),
+    ])
+    api.request("GET", path + "?from=2023-12-31&to=2024-01-01", 500,
+                token=alice_token, error_code="INTERNAL")
+
+    empty_email = "reports-empty@example.test"
+    api.register(empty_email)
+    check(api.login(empty_email), "2024-02-01", "2024-02-29", 0, [])
+    print("Report totals, inclusive periods, budget usage, overflow and JWT isolation passed", flush=True)
+
+
 def set_auth_ttl(stack, ttl):
     stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "auth",
                   env={"JWT_TTL": ttl} if ttl else None)
@@ -410,6 +461,8 @@ def jwt_expiration(stack, api, alice):
         require(0 < remaining <= 10, "Auth did not issue a token with the short TTL")
         time.sleep(remaining + 0.25)
         api.request("GET", "/api/auth/me", 401, token=short_token, error_code="UNAUTHENTICATED")
+        api.request("GET", "/api/reports/summary?from=2024-02-01&to=2024-02-29", 401,
+                    token=short_token, error_code="UNAUTHENTICATED")
         stack.check_secret_logs()
     finally:
         # The override applies to a single Compose invocation.
@@ -430,6 +483,7 @@ def run_e2e(stack):
     alice, bob, alice_token, bob_token = auth_cases(api)
     alice_food, bob_food = budget_cases(api, alice_token, bob_token, bob)
     extra_budgets, expenses_by_user = transaction_cases(api, alice, bob, alice_token, bob_token)
+    report_cases(api, alice_token, bob_token, bob)
     stack.compose("restart", "postgres")
     stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "postgres")
     for email, user, other, budgets in (

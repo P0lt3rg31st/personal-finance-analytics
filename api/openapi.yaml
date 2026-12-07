@@ -322,6 +322,67 @@ paths:
           $ref: '#/components/responses/LedgerUnavailable'
         '504':
           $ref: '#/components/responses/LedgerTimeout'
+  /api/reports/summary:
+    get:
+      operationId: getSummary
+      description: >
+        Summarize the authenticated user's expenses over an inclusive date range.
+        Both dates are required and from must be on or before to.
+        Duplicate and unknown query parameters are rejected.
+        Categories with a budget appear even if they have no spending.
+        The applicable limit is the current monthly budget multiplied by the number
+        of calendar months touched by the range. Each partial month counts as a full month.
+        Usage is the expense divided by the applicable limit, multiplied by 100.
+        Usage can exceed 100 percent after a budget is lowered.
+      security:
+        - bearerAuth: []
+      parameters:
+        - in: query
+          name: from
+          required: true
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+        - in: query
+          name: to
+          required: true
+          schema:
+            $ref: '#/components/schemas/CalendarDate'
+      responses:
+        '200':
+          description: Expense summary with categories ordered by name. An account with no matching expenses or budgets returns zero and an empty array.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportSummary'
+              example:
+                total_minor: 50000
+                categories:
+                  - category: food
+                    spent_minor: 40000
+                    limit_minor: 100000
+                    usage_percent: 40
+                  - category: travel
+                    spent_minor: 10000
+                    limit_minor: null
+                    usage_percent: null
+        '400':
+          description: Missing or invalid dates or query parameters (INVALID_PERIOD)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '401':
+          $ref: '#/components/responses/BearerUnauthorized'
+        '500':
+          description: Internal error or a monetary result outside the signed 64-bit range (INTERNAL)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '503':
+          $ref: '#/components/responses/LedgerUnavailable'
+        '504':
+          $ref: '#/components/responses/LedgerTimeout'
 components:
   securitySchemes:
     bearerAuth:
@@ -400,6 +461,42 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
   schemas:
+    ReportSummary:
+      type: object
+      required: [total_minor, categories]
+      properties:
+        total_minor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total expense in kopecks.
+        categories:
+          type: array
+          items:
+            $ref: '#/components/schemas/CategorySummary'
+    CategorySummary:
+      type: object
+      required: [category, spent_minor, limit_minor, usage_percent]
+      properties:
+        category:
+          type: string
+        spent_minor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Category expense in kopecks.
+        limit_minor:
+          type: integer
+          format: int64
+          minimum: 1
+          nullable: true
+          description: Applicable limit in kopecks, or null for a category without a budget.
+        usage_percent:
+          type: number
+          format: double
+          minimum: 0
+          nullable: true
+          description: Percentage of the applicable limit used, or null for a category without a budget.
     ExpenseAmount:
       type: integer
       format: int64

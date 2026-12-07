@@ -17,10 +17,11 @@ type LedgerServer struct {
 	ledgerv1.UnimplementedLedgerServiceServer
 	budgets      *usecase.Budgets
 	transactions *usecase.Transactions
+	reports      *usecase.Reports
 }
 
-func NewLedgerServer(budgets *usecase.Budgets, transactions *usecase.Transactions) *LedgerServer {
-	return &LedgerServer{budgets: budgets, transactions: transactions}
+func NewLedgerServer(budgets *usecase.Budgets, transactions *usecase.Transactions, reports *usecase.Reports) *LedgerServer {
+	return &LedgerServer{budgets: budgets, transactions: transactions, reports: reports}
 }
 
 func (s *LedgerServer) UpsertBudget(ctx context.Context, request *ledgerv1.UpsertBudgetRequest) (*ledgerv1.UpsertBudgetResponse, error) {

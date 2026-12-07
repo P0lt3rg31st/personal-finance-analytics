@@ -41,7 +41,7 @@ func (r budgetRepo) WithinTransaction(_ context.Context, work func(usecase.Trans
 }
 
 func TestUpsertBudgetValidation(t *testing.T) {
-	server := NewLedgerServer(usecase.NewBudgets(nil, nil), nil)
+	server := NewLedgerServer(usecase.NewBudgets(nil, nil), nil, nil)
 	for _, tc := range []struct {
 		name, user, category string
 		limit                int64
@@ -103,7 +103,7 @@ func TestBudgetRPCs(t *testing.T) {
 			return []domain.Budget{stored}, nil
 		},
 	}
-	server := NewLedgerServer(usecase.NewBudgets(repo, repo), nil)
+	server := NewLedgerServer(usecase.NewBudgets(repo, repo), nil, nil)
 	upsert, err := server.UpsertBudget(t.Context(), request)
 	if err != nil || !upsert.GetCreated() {
 		t.Fatalf("upsert = %v, error = %v", upsert, err)
@@ -120,7 +120,7 @@ func TestBudgetRPCs(t *testing.T) {
 	}
 
 	repo.txErr = errors.New("private database detail")
-	server = NewLedgerServer(usecase.NewBudgets(repo, repo), nil)
+	server = NewLedgerServer(usecase.NewBudgets(repo, repo), nil, nil)
 	upsert, err = server.UpsertBudget(t.Context(), request)
 	if upsert != nil || status.Code(err) != codes.Internal || strings.Contains(err.Error(), "private") {
 		t.Fatalf("failed commit = %v, error = %v", upsert, err)
