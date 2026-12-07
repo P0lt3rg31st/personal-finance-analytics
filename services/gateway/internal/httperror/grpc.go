@@ -34,10 +34,14 @@ func WriteGRPC(w http.ResponseWriter, err error) {
 		}
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(httpStatus)
 	// Status messages from upstream can contain infrastructure or user data.
-	json.NewEncoder(w).Encode(errorResponse{Error: apiError{Code: code, Message: http.StatusText(httpStatus)}})
+	Write(w, httpStatus, code, http.StatusText(httpStatus))
+}
+
+func Write(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(errorResponse{Error: apiError{Code: code, Message: message}})
 }
 
 func mapCode(code codes.Code) (int, string) {

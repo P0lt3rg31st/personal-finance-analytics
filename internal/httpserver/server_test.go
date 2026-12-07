@@ -9,7 +9,7 @@ import (
 func TestPing(t *testing.T) {
 	response := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/ping", nil)
-	newHandler().ServeHTTP(response, request)
+	NewMux().ServeHTTP(response, request)
 
 	if got := response.Code; got != http.StatusOK {
 		t.Errorf("status = %d, want %d", got, http.StatusOK)

@@ -6,6 +6,8 @@ import (
 	"os"
 
 	"github.com/P0lt3rg31st/personal-finance-analytics/internal/httpserver"
+	"github.com/P0lt3rg31st/personal-finance-analytics/internal/jwtauth"
+	"github.com/P0lt3rg31st/personal-finance-analytics/services/gateway/internal/authhttp"
 	"github.com/P0lt3rg31st/personal-finance-analytics/services/gateway/internal/grpcclient"
 )
 
@@ -16,6 +18,10 @@ func main() {
 }
 
 func run() error {
+	tokens, err := jwtauth.FromEnv()
+	if err != nil {
+		return err
+	}
 	authAddr := os.Getenv("AUTH_GRPC_ADDR")
 	if authAddr == "" {
 		authAddr = "127.0.0.1:50051"
@@ -33,5 +39,7 @@ func run() error {
 	if err := clients.Check(context.Background()); err != nil {
 		return err
 	}
-	return httpserver.Run("gateway", ":8080")
+	mux := httpserver.NewMux()
+	authhttp.RegisterRoutes(mux, clients.Auth, tokens)
+	return httpserver.Run("gateway", ":8080", mux)
 }
