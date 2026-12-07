@@ -69,6 +69,15 @@ jobs:
           --health-interval 2s
           --health-timeout 3s
           --health-retries 20
+      redis:
+        image: redis:8.10.4-alpine3.23
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v7.0.1
@@ -80,7 +89,7 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run PostgreSQL tests with race detection
+      - name: Run PostgreSQL and Redis tests with race detection
         run: make test-integration
         env:
           PGHOST: 127.0.0.1
@@ -89,6 +98,7 @@ jobs:
           PGUSER: finance_test
           PGPASSWORD: finance_ci_fixture
           PGSSLMODE: disable
+          REDIS_ADDR: 127.0.0.1:${{ job.services.redis.ports[6379] }}
 
   e2e:
     runs-on: ubuntu-24.04

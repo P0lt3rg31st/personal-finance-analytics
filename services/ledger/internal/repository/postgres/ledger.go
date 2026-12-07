@@ -83,7 +83,7 @@ func (w transactionWriter) UpsertBudget(ctx context.Context, userID, category st
 		ON CONFLICT (user_id, category) DO NOTHING RETURNING ` + budgetColumns
 	budget, err := scanBudget(w.tx.QueryRow(ctx, insert, userID, category, limitMinor))
 	if err == nil {
-		return budget, true, nil
+		return budget, true, w.advanceReportVersion(ctx, userID, category)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return domain.Budget{}, false, fmt.Errorf("insert budget: %w", err)
@@ -95,7 +95,7 @@ func (w transactionWriter) UpsertBudget(ctx context.Context, userID, category st
 	if err != nil {
 		return domain.Budget{}, false, fmt.Errorf("update budget: %w", err)
 	}
-	return budget, false, nil
+	return budget, false, w.advanceReportVersion(ctx, userID, category)
 }
 
 func scanBudget(row pgx.Row) (domain.Budget, error) {
@@ -130,5 +130,15 @@ func (w transactionWriter) CreateTransaction(ctx context.Context, expense domain
 	if err != nil {
 		return domain.Transaction{}, fmt.Errorf("insert transaction: %w", err)
 	}
-	return stored, nil
+	return stored, w.advanceReportVersion(ctx, expense.UserID, expense.Category)
+}
+
+func (w transactionWriter) advanceReportVersion(ctx context.Context, userID, category string) error {
+	const query = `INSERT INTO report_category_versions (user_id, category, version)
+		VALUES ($1, $2, 1)
+		ON CONFLICT (user_id, category) DO UPDATE SET version = report_category_versions.version + 1`
+	if _, err := w.tx.Exec(ctx, query, userID, category); err != nil {
+		return fmt.Errorf("advance report version: %w", err)
+	}
+	return nil
 }

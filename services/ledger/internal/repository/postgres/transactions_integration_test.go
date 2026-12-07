@@ -205,6 +205,13 @@ func TestConcurrentTransactionAndBudget(t *testing.T) {
 				_, _, err := usecase.NewBudgets(repo, transactor).Upsert(ctx, user, "food", 50)
 				return err
 			}
+			checkVersion := func(id, want string) {
+				t.Helper()
+				got, err := repo.ReportVersion(ctx, id)
+				if err != nil || got != want {
+					t.Fatalf("report version = %q, error = %v; want %q", got, err, want)
+				}
+			}
 			first, second := make(chan error, 1), make(chan error, 1)
 			go func() {
 				if scenario == "upsert then expense" {
@@ -228,11 +235,15 @@ func TestConcurrentTransactionAndBudget(t *testing.T) {
 				}
 			}()
 			waitForCategoryWaiter(t, ctx, pool, user)
+			checkVersion(user, "1")
 			for _, pair := range [][2]string{{other, "food"}, {user, "travel"}} {
 				if err := create(repo, pair[0], pair[1], 1); err != nil {
 					t.Fatalf("independent pair was blocked: %v", err)
 				}
 			}
+			// Travel commits first, while the food write remains uncommitted.
+			checkVersion(user, "2")
+			checkVersion(other, "1")
 			close(paused.release)
 			if err := <-first; err != nil {
 				t.Fatal(err)
@@ -253,7 +264,11 @@ func TestConcurrentTransactionAndBudget(t *testing.T) {
 				if err := create(repo, user, "food", 1); !errors.Is(err, usecase.ErrBudgetExceeded) {
 					t.Fatalf("expense after lowering below existing spend: %v", err)
 				}
+				checkVersion(user, "4")
+			} else {
+				checkVersion(user, "3")
 			}
+			checkVersion(other, "1")
 			var count, spent int
 			err := pool.QueryRow(ctx, `SELECT count(*), coalesce(sum(amount_minor), 0)::int FROM transactions
 				WHERE user_id = $1 AND category = 'food'`, user).Scan(&count, &spent)

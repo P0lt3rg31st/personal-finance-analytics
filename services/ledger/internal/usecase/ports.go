@@ -24,6 +24,16 @@ type ReportReader interface {
 	CategorySpending(ctx context.Context, userID string, from, to time.Time) ([]domain.CategorySpending, error)
 }
 
+type VersionedReportReader interface {
+	ReportReader
+	ReportVersion(ctx context.Context, userID string) (string, error)
+}
+
+type ReportCache interface {
+	Get(ctx context.Context, key string) (domain.Summary, bool, error)
+	Set(ctx context.Context, key string, summary domain.Summary) error
+}
+
 // TransactionWriter is valid only during the callback passed to WithinTransaction.
 type TransactionWriter interface {
 	// LockCategory serializes writes for the same user and normalized category
