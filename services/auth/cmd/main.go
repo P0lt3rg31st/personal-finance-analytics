@@ -3,11 +3,15 @@ package main
 import (
 	"log"
 
-	"github.com/P0lt3rg31st/personal-finance-analytics/internal/httpserver"
+	authv1 "github.com/P0lt3rg31st/personal-finance-analytics/api/gen/auth/v1"
+	"github.com/P0lt3rg31st/personal-finance-analytics/internal/grpcserver"
+	"google.golang.org/grpc"
 )
 
 func main() {
-	if err := httpserver.Run("auth", ":8081"); err != nil {
+	if err := grpcserver.Run(":50051", func(server *grpc.Server) {
+		authv1.RegisterAuthServiceServer(server, authv1.UnimplementedAuthServiceServer{})
+	}); err != nil {
 		log.Fatalf("auth: %v", err)
 	}
 }

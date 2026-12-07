@@ -1,0 +1,124 @@
+syntax = "proto3";
+
+package ledger.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/P0lt3rg31st/personal-finance-analytics/api/gen/ledger/v1;ledgerv1";
+
+// Gateway supplies the authenticated user ID on every call.
+service LedgerService {
+  rpc UpsertBudget(UpsertBudgetRequest) returns (UpsertBudgetResponse);
+  rpc ListBudgets(ListBudgetsRequest) returns (ListBudgetsResponse);
+  rpc CreateTransaction(CreateTransactionRequest) returns (CreateTransactionResponse);
+  rpc ListTransactions(ListTransactionsRequest) returns (ListTransactionsResponse);
+  rpc GetSummary(GetSummaryRequest) returns (GetSummaryResponse);
+  rpc ExportCSV(ExportCSVRequest) returns (ExportCSVResponse);
+  rpc ImportCSV(ImportCSVRequest) returns (ImportCSVResponse);
+}
+
+message Budget {
+  string category = 1;
+  int64 limit_minor = 2;
+  google.protobuf.Timestamp created_at = 3;
+  google.protobuf.Timestamp updated_at = 4;
+}
+
+message Transaction {
+  string id = 1;
+  int64 amount_minor = 2;
+  string category = 3;
+  string description = 4;
+  string date = 5; // YYYY-MM-DD
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message DateRange {
+  optional string from = 1; // YYYY-MM-DD, inclusive
+  optional string to = 2;   // YYYY-MM-DD, inclusive
+}
+
+message UpsertBudgetRequest {
+  string user_id = 1;
+  string category = 2;
+  int64 limit_minor = 3;
+}
+
+message UpsertBudgetResponse {
+  Budget budget = 1;
+  bool created = 2;
+}
+
+message ListBudgetsRequest {
+  string user_id = 1;
+}
+
+message ListBudgetsResponse {
+  repeated Budget budgets = 1;
+}
+
+message CreateTransactionRequest {
+  string user_id = 1;
+  int64 amount_minor = 2;
+  string category = 3;
+  string description = 4;
+  string date = 5; // YYYY-MM-DD
+}
+
+message CreateTransactionResponse {
+  Transaction transaction = 1;
+}
+
+message ListTransactionsRequest {
+  string user_id = 1;
+  DateRange period = 2;
+}
+
+message ListTransactionsResponse {
+  repeated Transaction transactions = 1;
+}
+
+message GetSummaryRequest {
+  string user_id = 1;
+  DateRange period = 2; // Both dates are required for summaries.
+}
+
+message CategorySummary {
+  string category = 1;
+  int64 spent_minor = 2;
+  // Both values are absent for categories without a budget.
+  optional int64 limit_minor = 3;
+  optional double usage_percent = 4;
+}
+
+message GetSummaryResponse {
+  int64 total_minor = 1;
+  repeated CategorySummary categories = 2;
+}
+
+message ExportCSVRequest {
+  string user_id = 1;
+  DateRange period = 2;
+}
+
+message ExportCSVResponse {
+  bytes csv = 1;
+}
+
+message ImportCSVRequest {
+  string user_id = 1;
+  bytes csv = 2;
+}
+
+message ImportRowError {
+  int32 record = 1;
+  string code = 2;
+  string message = 3;
+}
+
+message ImportCSVResponse {
+  int32 total = 1;
+  int32 imported = 2;
+  int32 rejected = 3;
+  repeated ImportRowError errors = 4;
+}

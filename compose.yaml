@@ -9,6 +9,14 @@ services:
       context: .
       args:
         SERVICE: gateway
+    environment:
+      AUTH_GRPC_ADDR: auth:50051
+      LEDGER_GRPC_ADDR: ledger:50052
+    depends_on:
+      auth:
+        condition: service_healthy
+      ledger:
+        condition: service_healthy
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
     healthcheck:
@@ -22,7 +30,7 @@ services:
         SERVICE: auth
     healthcheck:
       <<: *healthcheck
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/ping"]
+      test: ["CMD", "/usr/local/bin/service", "healthcheck"]
 
   ledger:
     build:
@@ -31,7 +39,7 @@ services:
         SERVICE: ledger
     healthcheck:
       <<: *healthcheck
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8082/ping"]
+      test: ["CMD", "/usr/local/bin/service", "healthcheck"]
 
   postgres:
     image: postgres:17.12-alpine3.24
