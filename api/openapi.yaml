@@ -17,6 +17,16 @@ paths:
               schema:
                 type: string
               example: "pong\n"
+    head:
+      operationId: pingHead
+      responses:
+        '200':
+          description: Gateway is running
+          headers:
+            Content-Type:
+              schema:
+                type: string
+              example: text/plain; charset=utf-8
   /api/auth/register:
     post:
       operationId: register
@@ -329,7 +339,9 @@ paths:
         Download the current user's expenses as UTF-8 CSV. Both dates are inclusive
         and independently optional. Unknown and duplicate query parameters are rejected.
         Rows are ordered by date, creation time and ID. The header is present even
-        when there are no matching expenses. Other methods return 405 with Allow set to GET.
+        when there are no matching expenses. Formula-like text and literal leading
+        apostrophes in categories or descriptions receive a protective leading
+        apostrophe. Other methods return 405 with Allow set to GET.
       security:
         - bearerAuth: []
       parameters:
@@ -383,6 +395,8 @@ paths:
         Upload one UTF-8 CSV file for the authenticated user. The required header is
         amount_minor,category,description,date. A UTF-8 BOM is accepted. Blank lines
         outside quoted fields are ignored. A header-only file returns zero counts.
+        A leading apostrophe before formula-like text or another apostrophe in a
+        category or description is treated as the export escape and removed.
         The file must be structurally readable before any record is saved. Invalid
         fields, an incorrect column count and budget violations reject individual
         records. Each accepted record is saved atomically in input order and

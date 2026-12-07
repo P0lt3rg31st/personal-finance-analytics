@@ -42,6 +42,26 @@ jobs:
       - name: Build Go packages
         run: go build ./...
 
+      - name: Verify Go module checksums
+        run: go mod verify
+
+      - name: Check generated protobuf code
+        shell: bash
+        run: |
+          proto_dir="$RUNNER_TEMP/protoc"
+          curl -fsSL https://github.com/protocolbuffers/protobuf/releases/download/v36.1/protoc-36.1-linux-x86_64.zip -o "$RUNNER_TEMP/protoc.zip"
+          printf '%s  %s\n' c4bc672d9d49214dc8cafdceadf4df92182d6ca8e3ec65a56b2d7de5602669b4 "$RUNNER_TEMP/protoc.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$proto_dir"
+          PATH="$proto_dir/bin:$PATH" make generate-proto
+          git diff --exit-code -- api/gen
+          test -z "$(git ls-files --others --exclude-standard -- api/gen)"
+
+      - name: Validate OpenAPI
+        run: |
+          python3 -m venv "$RUNNER_TEMP/openapi"
+          "$RUNNER_TEMP/openapi/bin/python" -m pip install openapi-spec-validator==0.7.2
+          "$RUNNER_TEMP/openapi/bin/python" -m openapi_spec_validator api/openapi.yaml
+
       - name: Test with race detection and coverage
         run: make test
 

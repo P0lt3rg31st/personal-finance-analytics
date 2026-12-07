@@ -139,6 +139,51 @@ func TestExportCSV(t *testing.T) {
 	}
 }
 
+func TestCSVFormulaEscapingRoundTrip(t *testing.T) {
+	date, err := time.Parse(time.DateOnly, "2024-02-29")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, input, exported string
+	}{
+		{"formula", "=1+2", "'=1+2"},
+		{"literal apostrophe", "'=1+2", "''=1+2"},
+		{"plus", "+1", "'+1"},
+		{"minus", "-1", "'-1"},
+		{"at", "@sum(1)", "'@sum(1)"},
+		{"leading space in description", "  =1+2", "'  =1+2"},
+		{"leading tab", "\ttext", "'\ttext"},
+		{"leading line break", "\ntext", "'\ntext"},
+		{"fullwidth", "＝1", "'＝1"},
+		{"quoted and multiline", "=1,\"abc\"\nline", "'=1,\"abc\"\nline"},
+		{"normal", "tea & cake", "tea & cake"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const category = "=category"
+			reader := csvListFunc(func(context.Context, string, domain.DateRange) ([]domain.Transaction, error) {
+				return []domain.Transaction{{AmountMinor: 1, Category: category, Description: tc.input, Date: date}}, nil
+			})
+			writer := &csvWriter{}
+			transactions := NewTransactions(reader, writer)
+			data, err := transactions.ExportCSV(t.Context(), expenseUser, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rows, err := csv.NewReader(strings.NewReader(string(data))).ReadAll()
+			want := [][]string{csvHeader(), {"1", "'=category", tc.exported, "2024-02-29"}}
+			if err != nil || !slices.EqualFunc(rows, want, slices.Equal[[]string]) {
+				t.Fatalf("CSV = %q, error = %v, want %q", rows, err, want)
+			}
+			result, err := transactions.ImportCSV(t.Context(), expenseUser, data)
+			if err != nil || result.Imported != 1 || len(writer.expenses) != 1 ||
+				writer.expenses[0].Category != category || writer.expenses[0].Description != tc.input {
+				t.Fatalf("import = %+v, error = %v, stored = %+v", result, err, writer.expenses)
+			}
+		})
+	}
+}
+
 func TestImportCSVWorkerOrder(t *testing.T) {
 	for range 3 {
 		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
