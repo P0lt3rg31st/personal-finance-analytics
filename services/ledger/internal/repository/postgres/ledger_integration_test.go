@@ -42,6 +42,11 @@ func TestBudgetUpsert(t *testing.T) {
 			t.Fatalf("budgets = %+v, want %+v, error = %v", got, want, err)
 		}
 	}
+	additional, created := upsertBudget(t, repo, first, "books", 1)
+	got, err := repo.ListBudgets(t.Context(), first)
+	if !created || err != nil || len(got) != 2 || got[0] != additional || got[1] != updated {
+		t.Fatalf("budgets ordered by category = %+v, error = %v", got, err)
+	}
 }
 
 func TestConcurrentBudgetUpsert(t *testing.T) {
@@ -52,6 +57,7 @@ func TestConcurrentBudgetUpsert(t *testing.T) {
 	ctx := t.Context()
 	start := make(chan struct{})
 	type result struct {
+		budget  domain.Budget
 		created bool
 		err     error
 	}
@@ -60,8 +66,11 @@ func TestConcurrentBudgetUpsert(t *testing.T) {
 		limit := int64(i+1) * 500
 		go func() {
 			<-start
-			_, created, err := budgets.Upsert(ctx, user, category, limit)
-			results <- result{created: created, err: err}
+			budget, created, err := budgets.Upsert(ctx, user, category, limit)
+			if err == nil && (budget.UserID != user || budget.Category != "food" || budget.LimitMinor != limit) {
+				err = fmt.Errorf("unexpected saved budget for limit %d: %+v", limit, budget)
+			}
+			results <- result{budget: budget, created: created, err: err}
 		}()
 	}
 	close(start)
@@ -69,13 +78,32 @@ func TestConcurrentBudgetUpsert(t *testing.T) {
 	if a.err != nil || b.err != nil || a.created == b.created {
 		t.Fatalf("concurrent upserts = %+v and %+v, want one insert and one update", a, b)
 	}
+	if !a.created {
+		a, b = b, a
+	}
 	got, err := budgets.List(ctx, user)
-	if err != nil || len(got) != 1 || got[0].Category != "food" || got[0].UpdatedAt.Before(got[0].CreatedAt) {
+	if err != nil || len(got) != 1 || got[0] != b.budget ||
+		!b.budget.CreatedAt.Equal(a.budget.CreatedAt) || b.budget.UpdatedAt.Before(a.budget.UpdatedAt) {
 		t.Fatalf("budgets after concurrent upserts = %+v, error = %v", got, err)
 	}
 }
 
-func TestBudgetUpsertHoldsCategoryLockUntilCommit(t *testing.T) {
+func TestBudgetUpsertHoldsCategoryLockUntilTransactionEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		rollback bool
+	}{
+		{name: "commit"},
+		{name: "rollback", rollback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkCategoryLock(t, tc.rollback)
+		})
+	}
+}
+
+func checkCategoryLock(t *testing.T, rollback bool) {
+	t.Helper()
 	pool, _ := postgrestest.Open(t)
 	repo := postgres.New(pool)
 	user := createUser(t, pool, "lock@example.com")
@@ -86,6 +114,10 @@ func TestBudgetUpsertHoldsCategoryLockUntilCommit(t *testing.T) {
 		return repo.WithinTransaction(ctx, func(writer usecase.TransactionWriter) error {
 			return writer.LockCategory(ctx, userID, category)
 		})
+	}
+	var wantErr error
+	if rollback {
+		wantErr = errors.New("rollback after lock check")
 	}
 	err := repo.WithinTransaction(ctx, func(writer usecase.TransactionWriter) error {
 		if _, _, err := writer.UpsertBudget(ctx, user, "food", 500); err != nil {
@@ -102,13 +134,13 @@ func TestBudgetUpsertHoldsCategoryLockUntilCommit(t *testing.T) {
 		if err := lock(wait, user, "food"); !errors.Is(err, context.DeadlineExceeded) {
 			return fmt.Errorf("same category lock = %v, want deadline exceeded", err)
 		}
-		return nil
+		return wantErr
 	})
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("transaction error = %v, want %v", err, wantErr)
 	}
 	if err := lock(ctx, user, "food"); err != nil {
-		t.Fatalf("acquire category lock after commit: %v", err)
+		t.Fatalf("acquire category lock after transaction ended: %v", err)
 	}
 }
 
@@ -199,8 +231,11 @@ func TestLedgerConstraints(t *testing.T) {
 		code   string
 	}{
 		{"zero budget", `INSERT INTO budgets (user_id, category, limit_minor) VALUES ($1, 'food', 0)`, user, "23514"},
+		{"budget without user", `INSERT INTO budgets (user_id, category, limit_minor) VALUES ($1, 'food', 1)`, "00000000-0000-0000-0000-000000000000", "23503"},
 		{"unnormalized category", `INSERT INTO budgets (user_id, category, limit_minor) VALUES ($1, ' Food ', 100)`, user, "23514"},
 		{"negative transaction", `INSERT INTO transactions (user_id, category, amount_minor, date) VALUES ($1, 'food', -1, CURRENT_DATE)`, user, "23514"},
+		{"empty transaction category", `INSERT INTO transactions (user_id, category, amount_minor, date) VALUES ($1, '', 1, CURRENT_DATE)`, user, "23514"},
+		{"overlong description", `INSERT INTO transactions (user_id, category, amount_minor, date, description) VALUES ($1, 'food', 1, CURRENT_DATE, repeat('a', 1001))`, user, "22001"},
 		{"unsupported date", `INSERT INTO transactions (user_id, category, amount_minor, date) VALUES ($1, 'food', 1, DATE 'infinity')`, user, "23514"},
 		{"missing user", `INSERT INTO transactions (user_id, category, amount_minor, date) VALUES ($1, 'food', 1, CURRENT_DATE)`, "00000000-0000-0000-0000-000000000000", "23503"},
 	} {

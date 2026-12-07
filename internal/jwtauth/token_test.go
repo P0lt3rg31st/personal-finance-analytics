@@ -1,7 +1,9 @@
 package jwtauth
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -46,18 +48,27 @@ func TestIssueAndVerify(t *testing.T) {
 
 func TestVerifyRejectsInvalidToken(t *testing.T) {
 	now := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	tokens, err := newTokens(testKey(32), time.Hour, func() time.Time { return now })
+	key := make([]byte, 32)
+	rand.Read(key)
+	tokens, err := newTokens(hex.EncodeToString(key), time.Hour, func() time.Time { return now })
 	if err != nil {
 		t.Fatal(err)
 	}
 	const header = `{"alg":"HS256","typ":"JWT"}`
 	validClaims := fmt.Sprintf(`{"sub":%q,"iss":%q,"exp":%d}`, testUserID, issuer, now.Add(time.Hour).Unix())
 	encode := base64.RawURLEncoding.EncodeToString
+	signEncoded := func(message string) string {
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(message))
+		return message + "." + encode(mac.Sum(nil))
+	}
 	sign := func(header, payload string) string {
-		message := encode([]byte(header)) + "." + encode([]byte(payload))
-		return message + "." + encode(tokens.sign(message))
+		return signEncoded(encode([]byte(header)) + "." + encode([]byte(payload)))
 	}
 	valid := sign(header, validClaims)
+	if id, err := tokens.Verify(valid); err != nil || id != testUserID {
+		t.Fatalf("independently signed HS256 token rejected, user = %q, error = %v", id, err)
+	}
 	headerPart, rest, _ := strings.Cut(valid, ".")
 	_, signature, _ := strings.Cut(rest, ".")
 	tamperedClaims := strings.Replace(validClaims, testUserID, "898cc76c-3f7c-4150-808c-18d748aa1730", 1)
@@ -75,9 +86,14 @@ func TestVerifyRejectsInvalidToken(t *testing.T) {
 		{"duplicate algorithm", sign(`{"alg":"none","alg":"HS256"}`, validClaims)},
 		{"unknown critical header", sign(`{"alg":"HS256","crit":["custom"],"custom":true}`, validClaims)},
 		{"wrong issuer", sign(header, strings.Replace(validClaims, issuer, "wrong", 1))},
+		{"duplicate subject", sign(header, strings.TrimSuffix(validClaims, "}")+`,"sub":"898cc76c-3f7c-4150-808c-18d748aa1730"}`)},
 		{"missing issuer", sign(header, fmt.Sprintf(`{"sub":%q,"exp":%d}`, testUserID, now.Add(time.Hour).Unix()))},
 		{"missing expiration", sign(header, fmt.Sprintf(`{"sub":%q,"iss":%q}`, testUserID, issuer))},
 		{"null expiration", sign(header, fmt.Sprintf(`{"sub":%q,"iss":%q,"exp":null}`, testUserID, issuer))},
+		{"string expiration", sign(header, fmt.Sprintf(`{"sub":%q,"iss":%q,"exp":"%d"}`, testUserID, issuer, now.Add(time.Hour).Unix()))},
+		{"overflowing expiration", sign(header, fmt.Sprintf(`{"sub":%q,"iss":%q,"exp":9223372036854775808}`, testUserID, issuer))},
+		{"expired with valid signature", sign(header, fmt.Sprintf(`{"sub":%q,"iss":%q,"exp":%d}`, testUserID, issuer, now.Add(-time.Second).Unix()))},
+		{"padded payload", signEncoded(headerPart + "." + encode([]byte(validClaims)) + "=")},
 		{"invalid subject", sign(header, strings.Replace(validClaims, testUserID, "not-a-uuid", 1))},
 		{"nil UUID", sign(header, strings.Replace(validClaims, testUserID, "00000000-0000-0000-0000-000000000000", 1))},
 		{"missing subject", sign(header, fmt.Sprintf(`{"iss":%q,"exp":%d}`, issuer, now.Add(time.Hour).Unix()))},
@@ -96,6 +112,8 @@ func TestTokenConfiguration(t *testing.T) {
 	for _, tc := range []struct{ name, secret, ttl, invalidField string }{
 		{"default TTL", key, "", ""},
 		{"longer key", testKey(48), "", ""},
+		{"minimum TTL", key, "1s", ""},
+		{"maximum TTL", key, "24h", ""},
 		{"empty secret", "", "1h", "JWT_SECRET"},
 		{"demo secret", "change-me", "1h", "JWT_SECRET"},
 		{"invalid hex", strings.Repeat("g", 64), "1h", "JWT_SECRET"},
@@ -111,8 +129,12 @@ func TestTokenConfiguration(t *testing.T) {
 			t.Setenv("JWT_TTL", tc.ttl)
 			tokens, err := FromEnv()
 			if tc.invalidField == "" {
-				if err != nil || tokens.ttl != time.Hour {
-					t.Fatalf("expected one-hour TTL, error = %v", err)
+				want := time.Hour
+				if tc.ttl != "" {
+					want, _ = time.ParseDuration(tc.ttl)
+				}
+				if err != nil || tokens.ttl != want {
+					t.Fatalf("expected TTL %v, error = %v", want, err)
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tc.invalidField) {
 				t.Fatalf("expected a configuration error for %s, got %v", tc.invalidField, err)

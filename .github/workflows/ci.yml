@@ -10,8 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  checks:
+  unit:
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v7.0.1
@@ -42,7 +43,7 @@ jobs:
         run: go build ./...
 
       - name: Test with race detection and coverage
-        run: go test -race -coverprofile=cover.out ./...
+        run: make test
 
       - name: Upload coverage report
         uses: actions/upload-artifact@v7.0.2
@@ -51,5 +52,65 @@ jobs:
           path: cover.out
           if-no-files-found: error
 
-      - name: Validate Docker Compose configuration
-        run: docker compose --env-file .env.example config --quiet
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17.12-alpine3.24
+        env:
+          POSTGRES_DB: finance_test
+          POSTGRES_USER: finance_test
+          POSTGRES_PASSWORD: finance_ci_fixture
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U finance_test -d finance_test"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run PostgreSQL tests with race detection
+        run: make test-integration
+        env:
+          PGHOST: 127.0.0.1
+          PGPORT: ${{ job.services.postgres.ports[5432] }}
+          PGDATABASE: finance_test
+          PGUSER: finance_test
+          PGPASSWORD: finance_ci_fixture
+          PGSSLMODE: disable
+
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Exercise application through Docker Compose
+        id: compose
+        shell: bash
+        run: |
+          set -o pipefail
+          (docker compose --env-file .env.example config --quiet && make test-e2e) \
+            2>&1 | tee "$RUNNER_TEMP/e2e.log"
+
+      - name: Upload E2E diagnostics
+        if: failure() && steps.compose.outcome == 'failure'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: e2e-diagnostics
+          path: ${{ runner.temp }}/e2e.log
+          if-no-files-found: error
