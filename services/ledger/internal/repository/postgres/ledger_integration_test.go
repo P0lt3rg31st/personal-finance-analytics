@@ -3,7 +3,9 @@
 package postgres_test
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"time"
@@ -45,6 +47,7 @@ func TestBudgetUpsert(t *testing.T) {
 func TestConcurrentBudgetUpsert(t *testing.T) {
 	pool, _ := postgrestest.Open(t)
 	repo := postgres.New(pool)
+	budgets := usecase.NewBudgets(repo, repo)
 	user := createUser(t, pool, "concurrent@example.com")
 	ctx := t.Context()
 	start := make(chan struct{})
@@ -53,15 +56,11 @@ func TestConcurrentBudgetUpsert(t *testing.T) {
 		err     error
 	}
 	results := make(chan result, 2)
-	for _, limit := range []int64{500, 1000} {
+	for i, category := range []string{" Food ", "food"} {
+		limit := int64(i+1) * 500
 		go func() {
 			<-start
-			var created bool
-			err := repo.WithinTransaction(ctx, func(writer usecase.TransactionWriter) error {
-				var err error
-				_, created, err = writer.UpsertBudget(ctx, user, "food", limit)
-				return err
-			})
+			_, created, err := budgets.Upsert(ctx, user, category, limit)
 			results <- result{created: created, err: err}
 		}()
 	}
@@ -70,9 +69,46 @@ func TestConcurrentBudgetUpsert(t *testing.T) {
 	if a.err != nil || b.err != nil || a.created == b.created {
 		t.Fatalf("concurrent upserts = %+v and %+v, want one insert and one update", a, b)
 	}
-	budgets, err := repo.ListBudgets(ctx, user)
-	if err != nil || len(budgets) != 1 || budgets[0].UpdatedAt.Before(budgets[0].CreatedAt) {
-		t.Fatalf("budgets after concurrent upserts = %+v, error = %v", budgets, err)
+	got, err := budgets.List(ctx, user)
+	if err != nil || len(got) != 1 || got[0].Category != "food" || got[0].UpdatedAt.Before(got[0].CreatedAt) {
+		t.Fatalf("budgets after concurrent upserts = %+v, error = %v", got, err)
+	}
+}
+
+func TestBudgetUpsertHoldsCategoryLockUntilCommit(t *testing.T) {
+	pool, _ := postgrestest.Open(t)
+	repo := postgres.New(pool)
+	user := createUser(t, pool, "lock@example.com")
+	other := createUser(t, pool, "other@example.com")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	lock := func(ctx context.Context, userID, category string) error {
+		return repo.WithinTransaction(ctx, func(writer usecase.TransactionWriter) error {
+			return writer.LockCategory(ctx, userID, category)
+		})
+	}
+	err := repo.WithinTransaction(ctx, func(writer usecase.TransactionWriter) error {
+		if _, _, err := writer.UpsertBudget(ctx, user, "food", 500); err != nil {
+			return err
+		}
+		if err := lock(ctx, other, "food"); err != nil {
+			return err
+		}
+		if err := lock(ctx, user, "transport"); err != nil {
+			return err
+		}
+		wait, stop := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer stop()
+		if err := lock(wait, user, "food"); !errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("same category lock = %v, want deadline exceeded", err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := lock(ctx, user, "food"); err != nil {
+		t.Fatalf("acquire category lock after commit: %v", err)
 	}
 }
 

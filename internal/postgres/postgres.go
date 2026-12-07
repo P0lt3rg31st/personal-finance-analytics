@@ -22,21 +22,21 @@ func Config() (*pgxpool.Config, error) {
 	return config, nil
 }
 
-// Check verifies the configured PostgreSQL connection before serving gRPC.
-func Check(ctx context.Context) error {
+// Open verifies the PostgreSQL connection and returns the pool to the caller.
+func Open(ctx context.Context) (*pgxpool.Pool, error) {
 	config, err := Config()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("initialize PostgreSQL pool: %w", err)
 	}
-	defer pool.Close()
 	if err := pool.Ping(ctx); err != nil {
-		return fmt.Errorf("connect to PostgreSQL: %w", err)
+		pool.Close()
+		return nil, fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
-	return nil
+	return pool, nil
 }

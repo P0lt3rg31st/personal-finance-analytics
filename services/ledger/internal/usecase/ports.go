@@ -7,12 +7,19 @@ import (
 )
 
 type Reader interface {
-	ListBudgets(ctx context.Context, userID string) ([]domain.Budget, error)
+	BudgetReader
 	ListTransactions(ctx context.Context, userID string, period domain.DateRange) ([]domain.Transaction, error)
+}
+
+type BudgetReader interface {
+	ListBudgets(ctx context.Context, userID string) ([]domain.Budget, error)
 }
 
 // TransactionWriter is valid only during the callback passed to WithinTransaction.
 type TransactionWriter interface {
+	// LockCategory serializes writes for the same user and normalized category
+	// until the transaction ends. UpsertBudget acquires it before writing.
+	LockCategory(ctx context.Context, userID, category string) error
 	UpsertBudget(ctx context.Context, userID, category string, limitMinor int64) (budget domain.Budget, created bool, err error)
 	CreateTransaction(ctx context.Context, expense domain.Transaction) (domain.Transaction, error)
 }
