@@ -1,0 +1,209 @@
+openapi: 3.0.3
+info:
+  title: Personal Finance Analytics
+  version: 0.4.0
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local development
+paths:
+  /ping:
+    get:
+      operationId: ping
+      responses:
+        '200':
+          description: Gateway is running
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: "pong\n"
+  /api/auth/register:
+    post:
+      operationId: register
+      requestBody:
+        $ref: '#/components/requestBodies/Credentials'
+      responses:
+        '201':
+          description: Account created
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id, email]
+                properties:
+                  user_id:
+                    type: string
+                    format: uuid
+                  email:
+                    type: string
+                    format: email
+        '400':
+          $ref: '#/components/responses/BadCredentialsRequest'
+        '409':
+          description: The normalized email already exists (EMAIL_TAKEN)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/AuthUnavailable'
+        '504':
+          $ref: '#/components/responses/AuthTimeout'
+  /api/auth/login:
+    post:
+      operationId: login
+      requestBody:
+        $ref: '#/components/requestBodies/Credentials'
+      responses:
+        '200':
+          description: Access token issued
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token]
+                properties:
+                  access_token:
+                    type: string
+                    description: HS256 JWT with a UUID subject, issuer and expiration
+        '400':
+          $ref: '#/components/responses/BadCredentialsRequest'
+        '401':
+          description: Incorrect email or password (INVALID_CREDENTIALS)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '413':
+          $ref: '#/components/responses/BodyTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/AuthUnavailable'
+        '504':
+          $ref: '#/components/responses/AuthTimeout'
+  /api/auth/me:
+    get:
+      operationId: currentUser
+      security:
+        - bearerAuth: []
+      responses:
+        '200':
+          description: Current user identified by the verified JWT
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [user_id]
+                properties:
+                  user_id:
+                    type: string
+                    format: uuid
+        '401':
+          description: Bearer token missing, invalid or expired (UNAUTHENTICATED)
+          headers:
+            WWW-Authenticate:
+              schema:
+                type: string
+                example: Bearer
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+              example:
+                error:
+                  code: UNAUTHENTICATED
+                  message: A valid Bearer token is required
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+  requestBodies:
+    Credentials:
+      required: true
+      description: Single JSON object up to 4096 bytes
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Credentials'
+          example:
+            email: demo@example.com
+            password: local-demo-password
+  responses:
+    BadCredentialsRequest:
+      description: Invalid JSON, email or password (INVALID_JSON, INVALID_EMAIL, INVALID_PASSWORD)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    BodyTooLarge:
+      description: Body exceeds 4096 bytes (BODY_TOO_LARGE)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    UnsupportedMedia:
+      description: Expected application/json (UNSUPPORTED_MEDIA_TYPE)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    InternalError:
+      description: Internal error (INTERNAL)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AuthUnavailable:
+      description: Auth service is unavailable (UNAVAILABLE)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    AuthTimeout:
+      description: Auth request timed out (DEADLINE_EXCEEDED)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Credentials:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          description: ASCII address, trimmed and converted to lowercase
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          description: Between 8 and 72 UTF-8 bytes, including any whitespace
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string

@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// Run serves the health endpoint until the process receives a shutdown signal.
-func Run(service, defaultAddr string) error {
+// Run serves handler until the process receives a shutdown signal.
+func Run(service, defaultAddr string, handler http.Handler) error {
 	addr := os.Getenv("HTTP_ADDR")
 	if addr == "" {
 		addr = defaultAddr
@@ -28,8 +28,9 @@ func Run(service, defaultAddr string) error {
 	}
 
 	server := &http.Server{
-		Handler:           newHandler(),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
 		WriteTimeout:      5 * time.Second,
 	}
 	serverErr := make(chan error, 1)
@@ -48,7 +49,7 @@ func Run(service, defaultAddr string) error {
 	}
 }
 
-func newHandler() http.Handler {
+func NewMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /ping", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
