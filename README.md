@@ -144,16 +144,50 @@ for attempt in 1 2; do
   printf '\n'
 done
 docker compose logs --since 1m ledger | grep -E 'report cache (miss|hit)'
-unset alice_token bob_token
 ```
 
 Первый запрос к этому периоду даёт `report cache miss`, повторный до истечения TTL — `report cache hit`. Если отчёт уже запрашивали, дождитесь истечения TTL или выберите новый период. После успешной записи следующий запрос снова даёт `miss`. При отказе Redis Ledger пишет `report cache unavailable`. Эти события не содержат UUID, токенов, дат, категорий или сумм.
+
+### CSV-импорт и экспорт
+
+Оба маршрута используют Bearer JWT. Экспорт скачивает расходы текущего пользователя в `transactions.csv` с `Content-Type: text/csv; charset=utf-8`. Параметры `from` и `to` включительны, каждый можно опустить. При отсутствии расходов файл содержит только заголовок.
+
+```sh
+curl -fsS "$base/api/transactions/export.csv?from=2024-02-01&to=2024-02-29" \
+  -H "Authorization: Bearer $alice_token" -o transactions.csv
+
+curl -fsS "$base/api/transactions/import.csv" \
+  -H "Authorization: Bearer $alice_token" \
+  -F 'file=@examples/transactions-with-errors.csv;type=text/csv'
+
+unset alice_token bob_token
+```
+
+Для импорта отправьте один файл в multipart-поле `file`. Формат обоих маршрутов — UTF-8 с разделителем-запятой и заголовком `amount_minor,category,description,date`. При импорте допускается UTF-8 BOM. Сумма задаётся целым количеством копеек, дата — в формате `YYYY-MM-DD`, описание можно оставить пустым. Поля с запятыми, кавычками или переносами заключаются в двойные кавычки. Кавычка внутри поля удваивается. Примеры доступны в [корректном файле](examples/transactions-valid.csv) и [файле с ошибками записей](examples/transactions-with-errors.csv).
+
+Максимум — 1 MiB на файл, 1 MiB + 64 KiB на multipart-запрос и 1000 записей данных. Превышение лимита байтов даёт `413`, лимита записей — `429`. Пустой файл, неверный заголовок, некорректный UTF-8 или сломанные кавычки дают `400` без вставок. Файл только с корректным заголовком даёт `200` с нулевыми счётчиками. Пустые строки вне кавычек пропускаются.
+
+Ответ `200` содержит `total`, `imported`, `rejected` и массив `errors`. Каждая отклонённая запись получает номер `record`, код `code` и сообщение `message`. Заголовок имеет номер 1, многострочное описание считается частью одной записи. При достаточном остатке бюджета ответ для примера с ошибками выглядит так.
+
+```json
+{
+  "total": 3,
+  "imported": 1,
+  "rejected": 2,
+  "errors": [
+    {"record": 3, "code": "INVALID_AMOUNT_MINOR", "message": "amount_minor must be positive"},
+    {"record": 4, "code": "INVALID_DATE", "message": "date must be a valid calendar date in YYYY-MM-DD format"}
+  ]
+}
+```
+
+Ledger запускает четыре горутины валидации на импорт и записывает проверенные расходы в порядке файла после проверки его структуры. Для каждой записи проверка месячного бюджета, вставка и обновление версии отчёта выполняются в одной транзакции PostgreSQL. Если остатка не хватает, запись получает `BUDGET_EXCEEDED`. При отмене или сбое уже подтверждённые расходы сохраняются. Повторный импорт допустимых записей может создать дубликаты.
 
 ## Приложения
 
 Точки входа находятся в `services/gateway/cmd`, `services/auth/cmd` и `services/ledger/cmd`. Gateway при запуске проверяет состояние обоих gRPC-сервисов. Каждый вызов из Gateway ограничен тремя секундами и учитывает более ранний дедлайн вызывающего кода. После запуска `/ping` проверяет доступность самого Gateway.
 
-Ledger обслуживает `UpsertBudget`, `ListBudgets`, `CreateTransaction`, `ListTransactions` и `GetSummary`. Остальные RPC Ledger пока возвращают `Unimplemented`. Compose публикует только HTTP-порт Gateway. В учебном окружении сервисы используют gRPC без TLS внутри сети Compose, а контракт Ledger предполагает, что Gateway передаёт идентификатор аутентифицированного пользователя.
+Ledger обслуживает `UpsertBudget`, `ListBudgets`, `CreateTransaction`, `ListTransactions`, `GetSummary`, `ExportCSV` и `ImportCSV`. Compose публикует только HTTP-порт Gateway. В учебном окружении сервисы используют gRPC без TLS внутри сети Compose, а контракт Ledger предполагает, что Gateway передаёт идентификатор аутентифицированного пользователя.
 
 Для запуска Go-процессов вне Compose используйте подготовленную локальную базу. В терминалах для миграций, Auth и Ledger задайте `PGHOST`, `PGDATABASE`, `PGUSER` и при необходимости `PGPORT`, `PGPASSWORD`, `PGSSLMODE`. В терминалах Auth и Gateway экспортируйте одинаковый `JWT_SECRET`. В терминале Auth можно также задать `JWT_TTL`. Сначала выполните `go run ./migrations/cmd`, затем запустите процессы в трёх терминалах.
 
@@ -182,9 +216,9 @@ go test ./...
 
 | Команда | Что проверяет | Требования |
 |---|---|---|
-| `make test` | Unit, HTTP, gRPC smoke, race detector, запись `cover.out` | Go и C-компилятор |
-| `make test-integration` | Все тесты с `integration` и race detector, включая Goose, репозитории, конкурентный upsert, месячные лимиты, откат, агрегацию, TTL и конкурентное заполнение кеша | Go, C-компилятор, тестовые PostgreSQL и Redis |
-| `make test-e2e` | Полный Compose, HTTP-контракты Auth, Budget, Transactions и Reports, истечение JWT, конкурентные расходы, сохранность после перезапуска PostgreSQL, hit/miss, TTL, инвалидация и восстановление после остановки Redis | Python 3.11+, Docker Engine и Docker Compose с `up --wait` |
+| `make test` | Unit, HTTP, gRPC smoke, CSV и отмена обработки, race detector, запись `cover.out` | Go и C-компилятор |
+| `make test-integration` | Все тесты с `integration` и race detector, включая Goose, репозитории, конкурентный upsert, месячные лимиты, откат, агрегацию, TTL, конкурентное заполнение кеша и CSV-импорт с PostgreSQL и Redis | Go, C-компилятор, тестовые PostgreSQL и Redis |
+| `make test-e2e` | Полный Compose, HTTP-контракты Auth, Budget, Transactions, Reports и CSV, истечение JWT, конкурентные расходы, сохранность после перезапуска PostgreSQL, hit/miss, TTL, инвалидация и восстановление после остановки Redis | Python 3.11+, Docker Engine и Docker Compose с `up --wait` |
 
 Для `make test-integration` задайте `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER`, `PGPASSWORD` и `PGSSLMODE` для выделенной тестовой PostgreSQL, а также `REDIS_ADDR` для тестового Redis. Учётной записи PostgreSQL нужно право создавать схемы. Тесты применяют миграции во временных схемах и удаляют эти схемы при завершении. Ключи Redis используют новые UUID и истекают по TTL. CI автоматически запускает оба сервиса и передаёт адреса.
 

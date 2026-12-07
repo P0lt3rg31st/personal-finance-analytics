@@ -2,9 +2,11 @@
 """Exercise Gateway, Auth, Ledger, PostgreSQL and Redis in an isolated Compose project."""
 
 import base64
+import csv
 from concurrent.futures import ThreadPoolExecutor
 import datetime
 import http.client
+import io
 import json
 import os
 from pathlib import Path
@@ -21,6 +23,10 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_MINOR = 2**63 - 1
+CSV_COLUMNS = ["amount_minor", "category", "description", "date"]
+CSV_HEADER = (",".join(CSV_COLUMNS) + "\n").encode()
+CSV_FILE_LIMIT = 1 << 20
+CSV_RECORD_LIMIT = 1000
 JWT_PATTERN = re.compile(r"eyJ[\w-]+\.[\w-]+\.[\w-]+")
 
 
@@ -147,11 +153,21 @@ class API:
             if path == "/api/auth/login" and status == 200:
                 require(response.getheader("Cache-Control") == "no-store",
                         f"{label}: missing no-store")
+            if media == "text/csv":
+                require(response.headers.get_content_charset() == "utf-8"
+                        and response.getheader("Content-Disposition") == 'attachment; filename="transactions.csv"'
+                        and response.getheader("Cache-Control") == "no-store",
+                        f"{label}: invalid CSV download headers")
             raw = response.read()
         except (OSError, http.client.HTTPException) as error:
             raise TestFailure(f"{label}: {type(error).__name__}") from None
         finally:
             connection.close()
+        if media == "text/csv":
+            try:
+                return list(csv.reader(io.StringIO(raw.decode("utf-8"), newline=""), strict=True))
+            except (ValueError, csv.Error):
+                raise TestFailure(f"{label}: invalid UTF-8 CSV") from None
         if media == "text/plain":
             require(raw == b"pong\n", f"{label}: wrong ping body")
             return None
@@ -541,6 +557,108 @@ def report_cache_cases(stack, api):
     print("Redis hit/miss, TTL, isolation, invalidation, concurrent writes and outage recovery passed", flush=True)
 
 
+def upload_csv(api, token, data, status=200, *, field="file", error_code=None, headers=None):
+    boundary = "pfa-" + secrets.token_hex(12)
+    body = (
+        f'--{boundary}\r\nContent-Disposition: form-data; name="{field}"; filename="expenses.csv"\r\n'
+        "Content-Type: text/csv\r\n\r\n"
+    ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    return api.request("POST", "/api/transactions/import.csv", status, token=token, body=body,
+                       headers={**(headers or {}), "Content-Type": f"multipart/form-data; boundary={boundary}"},
+                       error_code=error_code)
+
+
+def csv_cases(api, alice_token, bob_token, alice, bob, expenses_by_user):
+    export_path = "/api/transactions/export.csv"
+    for token, owner, other in ((alice_token, alice, bob), (bob_token, bob, alice)):
+        for query, start, end in (("", "", "9999-12-31"),
+                                  ("?from=2024-01-31&to=2024-02-29", "2024-01-31", "2024-02-29")):
+            expected = [[str(row[key]) for key in CSV_COLUMNS] for row in expenses_by_user[owner]
+                        if start <= row["date"] <= end]
+            rows = api.request("GET", export_path + query, 200, token=token,
+                               headers={"X-User-ID": other}, media="text/csv")
+            require(rows == [CSV_COLUMNS, *expected], "export differs from existing expenses for this user and period")
+    for token in (None, "invalid"):
+        api.request("GET", export_path, 401, token=token, error_code="UNAUTHENTICATED")
+        upload_csv(api, token, CSV_HEADER, 401, error_code="UNAUTHENTICATED")
+    api.request("GET", export_path + "?from=2024-03-01&to=2024-02-29", 400, token=alice_token,
+                error_code="INVALID_PERIOD")
+
+    owner_email, other_email = "csv-owner@example.test", "csv-other@example.test"
+    api.register(owner_email)
+    other = api.register(other_email)
+    token, other_token = api.login(owner_email), api.login(other_email)
+    api.save_budget(token, 201, "еда", 100)
+    api.save_budget(other_token, 201, "еда", 200)
+    spoof = {"X-User-ID": other}
+    day = "2024-02-29"
+    query = f"?from={day}&to={day}"
+
+    def export(user, period=""):
+        return api.request("GET", export_path + period, 200, token=user, media="text/csv", headers=spoof)
+
+    def summary(user, total, limit):
+        result = api.request("GET", "/api/reports/summary" + query, 200, token=user)
+        require(result == {"total_minor": total, "categories": [
+            {"category": "еда", "spent_minor": total, "limit_minor": limit, "usage_percent": total / limit * 100},
+        ]}, "wrong report after CSV operation")
+
+    require(export(token) == [CSV_COLUMNS], "empty download must contain the header")
+    valid_row = "60,еда,,2024-02-29\n".encode()
+    upload_csv(api, token, CSV_HEADER, 400, field="wrong", error_code="INVALID_MULTIPART")
+    upload_csv(api, token, b"", 400, error_code="INVALID_CSV_HEADER")
+    upload_csv(api, token, b"amount,category,description,date\n" + valid_row, 400, error_code="INVALID_CSV_HEADER")
+    upload_csv(api, token, CSV_HEADER + valid_row + b'1,food,"open', 400, error_code="INVALID_CSV")
+    upload_csv(api, token, CSV_HEADER + valid_row + b"\xff", 400, error_code="INVALID_CSV")
+    upload_csv(api, token, CSV_HEADER + valid_row * (CSV_RECORD_LIMIT + 1), 429,
+               error_code="CSV_TOO_MANY_RECORDS")
+    at_limit = CSV_HEADER.ljust(CSV_FILE_LIMIT, b"\n")
+    upload_csv(api, token, at_limit + b"\n", 413, error_code="CSV_TOO_LARGE")
+    require(upload_csv(api, token, at_limit) == {"total": 0, "imported": 0, "rejected": 0, "errors": []},
+            "file at byte limit did not pass")
+    bad_row = b"0,food,,2024-02-29\n"
+    boundary_report = upload_csv(api, token, CSV_HEADER + bad_row * CSV_RECORD_LIMIT)
+    require(boundary_report.get("total") == boundary_report.get("rejected") == CSV_RECORD_LIMIT
+            and boundary_report.get("imported") == 0
+            and [row.get("record") for row in boundary_report.get("errors", [])] == list(range(2, CSV_RECORD_LIMIT + 2)),
+            "file at record limit did not pass")
+    require(export(token) == [CSV_COLUMNS], "malformed and oversized imports changed stored expenses")
+
+    require(upload_csv(api, other_token, CSV_HEADER + valid_row)["imported"] == 1, "other user import failed")
+    summary(token, 0, 100)
+    summary(token, 0, 100)
+    summary(other_token, 60, 200)
+
+    description = 'Чай, "чёрный"\nс лимоном'
+    entries = [
+        [60, " ЕДА ", description, day], [0, "еда", "", day], [60, "еда", "over budget", day],
+        [1, "еда", "", "2024-02-30"], [40, "еда", "", day], [5, "поездки", "March", "2024-03-01"],
+    ]
+    stream = io.StringIO(newline="")
+    csv.writer(stream).writerows([CSV_COLUMNS, *entries])
+    report = upload_csv(api, token, stream.getvalue().encode("utf-8"), headers=spoof)
+    require(report == {"total": 6, "imported": 3, "rejected": 3, "errors": [
+        {"record": 3, "code": "INVALID_AMOUNT_MINOR", "message": "amount_minor must be positive"},
+        {"record": 4, "code": "BUDGET_EXCEEDED", "message": "Budget limit exceeded"},
+        {"record": 5, "code": "INVALID_DATE", "message": "date must be a valid calendar date in YYYY-MM-DD format"},
+    ]}, "wrong CSV record errors or counts")
+    expected = [["60", "еда", description, day], ["40", "еда", "", day]]
+    require(export(token, query) == [CSV_COLUMNS, *expected], "period export lost or added a CSV record")
+    require(export(token) == [CSV_COLUMNS, *expected, ["5", "поездки", "March", "2024-03-01"]],
+            "unfiltered export did not include the out-of-period transaction")
+    require(export(other_token) == [CSV_COLUMNS, ["60", "еда", "", day]], "CSV import crossed user boundaries")
+    summary(token, 100, 100)
+    summary(token, 100, 100)
+    summary(other_token, 60, 200)
+
+    repeat = CSV_HEADER + "5,поездки,March,2024-03-01\n".encode()
+    march_row = ["5", "поездки", "March", "2024-03-01"]
+    require(upload_csv(api, token, repeat) == {"total": 1, "imported": 1, "rejected": 0, "errors": []}
+            and export(token, "?from=2024-03-01") == [CSV_COLUMNS, march_row, march_row],
+            "re-import did not create a second eligible expense")
+    print("CSV export, partial import, limits, JWT isolation and report refresh passed", flush=True)
+
+
 def set_auth_ttl(stack, ttl):
     stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "auth",
                   env={"JWT_TTL": ttl} if ttl else None)
@@ -569,6 +687,8 @@ def jwt_expiration(stack, api, alice):
         api.request("GET", "/api/auth/me", 401, token=short_token, error_code="UNAUTHENTICATED")
         api.request("GET", "/api/reports/summary?from=2024-02-01&to=2024-02-29", 401,
                     token=short_token, error_code="UNAUTHENTICATED")
+        api.request("GET", "/api/transactions/export.csv", 401, token=short_token, error_code="UNAUTHENTICATED")
+        upload_csv(api, short_token, CSV_HEADER, 401, error_code="UNAUTHENTICATED")
         stack.check_secret_logs()
     finally:
         # The override applies to a single Compose invocation.
@@ -602,6 +722,7 @@ def run_e2e(stack):
         api.transactions(token, expenses_by_user[user], headers={"X-User-ID": other})
     check_transaction_rows(stack, expenses_by_user)
     print("Accounts, budgets and transactions persisted after PostgreSQL restart", flush=True)
+    csv_cases(api, alice_token, bob_token, alice, bob, expenses_by_user)
     report_cache_cases(stack, api)
     stack.check_secret_logs()
     jwt_expiration(stack, api, alice)

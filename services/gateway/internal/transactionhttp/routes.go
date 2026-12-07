@@ -61,22 +61,9 @@ func RegisterRoutes(mux *http.ServeMux, client Client, verifier authhttp.TokenVe
 	}))
 
 	list := authhttp.RequireBearer(verifier, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		params, err := url.ParseQuery(r.URL.RawQuery)
-		if err != nil {
-			httperror.Write(w, http.StatusBadRequest, "INVALID_PERIOD", "Expected optional from and to dates")
+		period, ok := readPeriod(w, r)
+		if !ok {
 			return
-		}
-		period := &ledgerv1.DateRange{}
-		for key, values := range params {
-			if len(values) != 1 || (key != "from" && key != "to") {
-				httperror.Write(w, http.StatusBadRequest, "INVALID_PERIOD", "Expected optional from and to dates")
-				return
-			}
-			if key == "from" {
-				period.From = &values[0]
-			} else {
-				period.To = &values[0]
-			}
 		}
 		result, err := client.ListTransactions(r.Context(), &ledgerv1.ListTransactionsRequest{
 			UserId: authhttp.UserID(r.Context()), Period: period,
@@ -111,4 +98,25 @@ func fromProto(item *ledgerv1.Transaction) transaction {
 		ID: item.GetId(), AmountMinor: item.GetAmountMinor(), Category: item.GetCategory(),
 		Description: item.GetDescription(), Date: item.GetDate(), CreatedAt: item.GetCreatedAt().AsTime(),
 	}
+}
+
+func readPeriod(w http.ResponseWriter, r *http.Request) (*ledgerv1.DateRange, bool) {
+	params, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		httperror.Write(w, http.StatusBadRequest, "INVALID_PERIOD", "Expected optional from and to dates")
+		return nil, false
+	}
+	period := &ledgerv1.DateRange{}
+	for key, values := range params {
+		if len(values) != 1 || (key != "from" && key != "to") {
+			httperror.Write(w, http.StatusBadRequest, "INVALID_PERIOD", "Expected optional from and to dates")
+			return nil, false
+		}
+		if key == "from" {
+			period.From = &values[0]
+		} else {
+			period.To = &values[0]
+		}
+	}
+	return period, true
 }

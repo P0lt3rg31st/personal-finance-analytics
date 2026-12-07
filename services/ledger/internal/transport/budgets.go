@@ -54,29 +54,16 @@ func toProtoBudget(budget domain.Budget) *ledgerv1.Budget {
 }
 
 func ledgerError(err error) error {
-	var reason string
-	code := codes.InvalidArgument
-	switch {
-	case errors.Is(err, usecase.ErrInvalidCategory):
-		reason = "INVALID_CATEGORY"
-	case errors.Is(err, usecase.ErrInvalidLimitMinor):
-		reason = "INVALID_LIMIT_MINOR"
-	case errors.Is(err, usecase.ErrInvalidAmount):
-		reason = "INVALID_AMOUNT_MINOR"
-	case errors.Is(err, usecase.ErrInvalidDescription):
-		reason = "INVALID_DESCRIPTION"
-	case errors.Is(err, usecase.ErrInvalidDate):
-		reason = "INVALID_DATE"
-	case errors.Is(err, usecase.ErrInvalidPeriod):
-		reason = "INVALID_PERIOD"
-	case errors.Is(err, usecase.ErrBudgetExceeded):
-		code, reason = codes.FailedPrecondition, "BUDGET_EXCEEDED"
-	case errors.Is(err, usecase.ErrInvalidUserID):
-		return status.Error(codes.Unauthenticated, usecase.ErrInvalidUserID.Error())
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		return status.FromContextError(err).Err()
-	default:
-		return status.Error(codes.Internal, "ledger service error")
+	code, reason := ledgerProblem(err)
+	if reason == "" {
+		switch {
+		case errors.Is(err, usecase.ErrInvalidUserID):
+			return status.Error(codes.Unauthenticated, usecase.ErrInvalidUserID.Error())
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			return status.FromContextError(err).Err()
+		default:
+			return status.Error(codes.Internal, "ledger service error")
+		}
 	}
 	rpcStatus := status.New(code, err.Error())
 	withDetails, detailErr := rpcStatus.WithDetails(&errdetails.ErrorInfo{Reason: reason, Domain: "ledger"})
@@ -84,4 +71,35 @@ func ledgerError(err error) error {
 		return rpcStatus.Err()
 	}
 	return withDetails.Err()
+}
+
+func ledgerProblem(err error) (codes.Code, string) {
+	switch {
+	case errors.Is(err, usecase.ErrInvalidCategory):
+		return codes.InvalidArgument, "INVALID_CATEGORY"
+	case errors.Is(err, usecase.ErrInvalidLimitMinor):
+		return codes.InvalidArgument, "INVALID_LIMIT_MINOR"
+	case errors.Is(err, usecase.ErrInvalidAmount), errors.Is(err, usecase.ErrCSVAmount):
+		return codes.InvalidArgument, "INVALID_AMOUNT_MINOR"
+	case errors.Is(err, usecase.ErrInvalidDescription):
+		return codes.InvalidArgument, "INVALID_DESCRIPTION"
+	case errors.Is(err, usecase.ErrInvalidDate):
+		return codes.InvalidArgument, "INVALID_DATE"
+	case errors.Is(err, usecase.ErrInvalidPeriod):
+		return codes.InvalidArgument, "INVALID_PERIOD"
+	case errors.Is(err, usecase.ErrBudgetExceeded):
+		return codes.FailedPrecondition, "BUDGET_EXCEEDED"
+	case errors.Is(err, usecase.ErrCSVHeader):
+		return codes.InvalidArgument, "INVALID_CSV_HEADER"
+	case errors.Is(err, usecase.ErrCSVFormat):
+		return codes.InvalidArgument, "INVALID_CSV"
+	case errors.Is(err, usecase.ErrCSVColumns):
+		return codes.InvalidArgument, "INVALID_CSV_COLUMNS"
+	case errors.Is(err, usecase.ErrCSVTooLarge):
+		return codes.ResourceExhausted, "CSV_TOO_LARGE"
+	case errors.Is(err, usecase.ErrCSVTooMany):
+		return codes.ResourceExhausted, "CSV_TOO_MANY_RECORDS"
+	default:
+		return codes.Internal, ""
+	}
 }
