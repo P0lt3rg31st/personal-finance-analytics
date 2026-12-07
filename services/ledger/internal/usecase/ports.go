@@ -2,12 +2,17 @@ package usecase
 
 import (
 	"context"
+	"time"
 
 	"github.com/P0lt3rg31st/personal-finance-analytics/services/ledger/internal/domain"
 )
 
 type Reader interface {
 	BudgetReader
+	TransactionReader
+}
+
+type TransactionReader interface {
 	ListTransactions(ctx context.Context, userID string, period domain.DateRange) ([]domain.Transaction, error)
 }
 
@@ -21,6 +26,7 @@ type TransactionWriter interface {
 	// until the transaction ends. UpsertBudget acquires it before writing.
 	LockCategory(ctx context.Context, userID, category string) error
 	UpsertBudget(ctx context.Context, userID, category string, limitMinor int64) (budget domain.Budget, created bool, err error)
+	ExceedsBudget(ctx context.Context, expense domain.Transaction, monthStart, nextMonth time.Time) (bool, error)
 	CreateTransaction(ctx context.Context, expense domain.Transaction) (domain.Transaction, error)
 }
 

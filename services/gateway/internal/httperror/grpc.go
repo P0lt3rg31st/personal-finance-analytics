@@ -35,7 +35,11 @@ func WriteGRPC(w http.ResponseWriter, err error) {
 	}
 
 	// Status messages from upstream can contain infrastructure or user data.
-	Write(w, httpStatus, code, http.StatusText(httpStatus))
+	message := http.StatusText(httpStatus)
+	if rpcStatus.Code() == codes.FailedPrecondition && code == "BUDGET_EXCEEDED" {
+		message = "Budget limit exceeded"
+	}
+	Write(w, httpStatus, code, message)
 }
 
 func Write(w http.ResponseWriter, status int, code, message string) {

@@ -10,6 +10,7 @@ import (
 	"github.com/P0lt3rg31st/personal-finance-analytics/services/gateway/internal/authhttp"
 	"github.com/P0lt3rg31st/personal-finance-analytics/services/gateway/internal/budgethttp"
 	"github.com/P0lt3rg31st/personal-finance-analytics/services/gateway/internal/grpcclient"
+	"github.com/P0lt3rg31st/personal-finance-analytics/services/gateway/internal/transactionhttp"
 )
 
 func main() {
@@ -43,5 +44,6 @@ func run() error {
 	mux := httpserver.NewMux()
 	authhttp.RegisterRoutes(mux, clients.Auth, tokens)
 	budgethttp.RegisterRoutes(mux, clients.Ledger, tokens)
+	transactionhttp.RegisterRoutes(mux, clients.Ledger, tokens)
 	return httpserver.Run("gateway", ":8080", mux)
 }

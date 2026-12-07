@@ -2,6 +2,7 @@
 """Exercise Gateway, Auth, Ledger and PostgreSQL in an isolated Compose project."""
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import datetime
 import http.client
 import json
@@ -13,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -125,14 +127,17 @@ class API:
         if token is not None:
             request_headers["Authorization"] = "Bearer " + token
         if isinstance(body, dict):
-            body = json.dumps(body)
+            body = json.dumps(body, ensure_ascii=False).encode("utf-8")
         if body is not None:
             request_headers.setdefault("Content-Type", "application/json")
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         try:
             connection.request(method, path, body=body, headers=request_headers)
             response = connection.getresponse()
-            require(response.status == status, f"{label}, got HTTP {response.status}")
+            allowed = status if isinstance(status, tuple) else (status,)
+            require(response.status in allowed, f"{label}, got HTTP {response.status}")
+            if response.status < 400:
+                error_code = None
             require(response.headers.get_content_type() == media, f"{label}: wrong Content-Type")
             if error_code == "UNAUTHENTICATED":
                 require(response.getheader("WWW-Authenticate") == "Bearer",
@@ -265,6 +270,111 @@ def budget_cases(api, alice_token, bob_token, bob):
     return updated, other
 
 
+def transaction_cases(api, alice, bob, alice_token, bob_token):
+    path = "/api/transactions"
+
+    def create(token, amount, category, date, status=201, **fields):
+        return api.request("POST", path, status, token=token,
+                           body={"amount_minor": amount, "category": category, "date": date, **fields},
+                           error_code="BUDGET_EXCEEDED" if status in (409, (201, 409)) else None)
+
+    def check_expense(row, amount, category, date, description=""):
+        require(set(row) == {"id", "amount_minor", "category", "date", "description", "created_at"}
+                and isinstance(row["id"], str)
+                and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", row["id"])
+                and uuid.UUID(row["id"]).int != 0 and type(row["amount_minor"]) is int
+                and (row["amount_minor"], row["category"], row["date"], row["description"])
+                == (amount, category, date, description)
+                and datetime.datetime.fromisoformat(row["created_at"]).tzinfo,
+                "unexpected transaction representation")
+
+    def expect_list(token, rows, query="", headers=None):
+        require(api.request("GET", path + query, 200, token=token, headers=headers)
+                == {"transactions": rows}, "unexpected transactions or ownership")
+
+    def check_database(owned_rows):
+        result = api.stack.compose(
+            "exec", "-T", "postgres", "psql", "-XAt", "-F", "|", "-v", "ON_ERROR_STOP=1",
+            "-U", "finance_e2e", "-d", "finance_e2e", "-c",
+            "SELECT user_id, id, amount_minor, category, to_char(date, 'YYYY-MM-DD') FROM transactions",
+        )
+        expected = [
+            f"{owner}|{row['id']}|{row['amount_minor']}|{row['category']}|{row['date']}"
+            for owner, row in owned_rows
+        ]
+        require(sorted(result.splitlines()) == sorted(expected), "unexpected stored transaction rows")
+
+    for method in ("GET", "POST"):
+        api.request(method, path, 401, error_code="UNAUTHENTICATED")
+        api.request(method, path, 401, token="invalid", error_code="UNAUTHENTICATED")
+    expect_list(alice_token, [])
+    valid = {"amount_minor": 1, "category": "travel", "date": "2024-02-29"}
+    for override, code in (
+        ({"amount_minor": 0}, "INVALID_AMOUNT_MINOR"),
+        ({"amount_minor": -1}, "INVALID_AMOUNT_MINOR"),
+        ({"amount_minor": 1.5}, "INVALID_JSON"),
+        ({"amount_minor": MAX_MINOR + 1}, "INVALID_JSON"),
+        ({"category": " "}, "INVALID_CATEGORY"),
+        ({"category": "я" * 101}, "INVALID_CATEGORY"),
+        ({"description": "я" * 1001}, "INVALID_DESCRIPTION"),
+        ({"date": "2024-2-29"}, "INVALID_DATE"),
+        ({"date": "2023-02-29"}, "INVALID_DATE"),
+        ({"extra": True}, "INVALID_JSON"),
+        ({"user_id": bob}, "INVALID_JSON"),
+    ):
+        api.request("POST", path, 400, token=alice_token, body={**valid, **override}, error_code=code)
+    check_database([])
+
+    leap = create(alice_token, 1, " Travel ", "2024-02-29")
+    check_expense(leap, 1, "travel", "2024-02-29")
+    march = create(alice_token, MAX_MINOR, "TRAVEL", "2024-03-01", description="Поездка")
+    check_expense(march, MAX_MINOR, "travel", "2024-03-01", "Поездка")
+    foreign = create(bob_token, 1, "Travel", "2024-02-29")
+    expect_list(alice_token, [leap, march], headers={"X-User-ID": bob})
+    expect_list(alice_token, [march], "?from=2024-03-01")
+    expect_list(alice_token, [leap], "?to=2024-02-29")
+    expect_list(alice_token, [leap], "?from=2024-02-29&to=2024-02-29")
+    expect_list(alice_token, [], "?to=2024-02-28")
+    expect_list(bob_token, [foreign])
+    for query in ("?from=2024-03-01&to=2024-02-29", "?from=2024-02-30", "?to=", f"?user_id={bob}"):
+        api.request("GET", path + query, 400, token=alice_token, error_code="INVALID_PERIOD")
+
+    api.save_budget(alice_token, 201, "monthly", 100)
+    january = create(alice_token, 100, "monthly", "2024-01-31")
+    february = create(alice_token, 60, "monthly", "2024-02-29")
+    create(alice_token, 41, " Monthly ", "2024-02-01", 409)
+    older = create(alice_token, 40, "monthly", "2024-02-01")
+    create(alice_token, 1, "monthly", "2024-02-29", 409)
+    december = create(alice_token, 100, "monthly", "2023-12-31")
+    other_monthly = create(bob_token, 101, "monthly", "2024-02-29")
+    api.save_budget(alice_token, 200, "monthly", 99)
+    create(alice_token, 1, "monthly", "2024-02-29", 409)
+    unordered = api.request("GET", path + "?from=2024-02-29&to=2024-02-29", 200, token=alice_token)
+    require(sorted(row["id"] for row in unordered["transactions"]) == sorted([february["id"], leap["id"]]),
+            "budget change or rejection altered February history")
+
+    api.save_budget(alice_token, 201, "race", 100)
+    start = threading.Barrier(2, timeout=10)
+
+    def concurrent_expense():
+        start.wait()
+        return create(alice_token, 60, "race", "2024-04-01", (201, 409))
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        futures = [executor.submit(concurrent_expense) for _ in range(2)]
+        results = [future.result(timeout=15) for future in futures]
+    accepted = [row for row in results if "id" in row]
+    rejected = [row for row in results if "error" in row]
+    require(len(accepted) == len(rejected) == 1
+            and rejected[0]["error"] == {"code": "BUDGET_EXCEEDED", "message": "Budget limit exceeded"},
+            "expected one successful expense and one budget rejection")
+    check_expense(accepted[0], 60, "race", "2024-04-01")
+    expect_list(alice_token, accepted, "?from=2024-04-01")
+    check_database([(alice, row) for row in (leap, march, january, february, older, december, *accepted)]
+                   + [(bob, foreign), (bob, other_monthly)])
+    print("Transactions, period, isolation, monthly budget and concurrent PostgreSQL writes passed", flush=True)
+
+
 def set_auth_ttl(stack, ttl):
     stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "auth",
                   env={"JWT_TTL": ttl} if ttl else None)
@@ -310,6 +420,7 @@ def run_e2e(stack):
     print("Compose healthy and Gateway /ping passed", flush=True)
     alice, bob, alice_token, bob_token = auth_cases(api)
     updated, other = budget_cases(api, alice_token, bob_token, bob)
+    transaction_cases(api, alice, bob, alice_token, bob_token)
     stack.compose("restart", "postgres")
     stack.compose("up", "-d", "--no-deps", "--wait", "--wait-timeout", "90", "postgres")
     api.budgets(api.login("alice@example.test"), [updated])

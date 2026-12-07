@@ -15,17 +15,18 @@ import (
 
 type LedgerServer struct {
 	ledgerv1.UnimplementedLedgerServiceServer
-	budgets *usecase.Budgets
+	budgets      *usecase.Budgets
+	transactions *usecase.Transactions
 }
 
-func NewLedgerServer(budgets *usecase.Budgets) *LedgerServer {
-	return &LedgerServer{budgets: budgets}
+func NewLedgerServer(budgets *usecase.Budgets, transactions *usecase.Transactions) *LedgerServer {
+	return &LedgerServer{budgets: budgets, transactions: transactions}
 }
 
 func (s *LedgerServer) UpsertBudget(ctx context.Context, request *ledgerv1.UpsertBudgetRequest) (*ledgerv1.UpsertBudgetResponse, error) {
 	budget, created, err := s.budgets.Upsert(ctx, request.GetUserId(), request.GetCategory(), request.GetLimitMinor())
 	if err != nil {
-		return nil, budgetError(err)
+		return nil, ledgerError(err)
 	}
 	return &ledgerv1.UpsertBudgetResponse{Budget: toProtoBudget(budget), Created: created}, nil
 }
@@ -33,7 +34,7 @@ func (s *LedgerServer) UpsertBudget(ctx context.Context, request *ledgerv1.Upser
 func (s *LedgerServer) ListBudgets(ctx context.Context, request *ledgerv1.ListBudgetsRequest) (*ledgerv1.ListBudgetsResponse, error) {
 	budgets, err := s.budgets.List(ctx, request.GetUserId())
 	if err != nil {
-		return nil, budgetError(err)
+		return nil, ledgerError(err)
 	}
 	result := make([]*ledgerv1.Budget, 0, len(budgets))
 	for _, budget := range budgets {
@@ -51,21 +52,32 @@ func toProtoBudget(budget domain.Budget) *ledgerv1.Budget {
 	}
 }
 
-func budgetError(err error) error {
+func ledgerError(err error) error {
 	var reason string
+	code := codes.InvalidArgument
 	switch {
 	case errors.Is(err, usecase.ErrInvalidCategory):
 		reason = "INVALID_CATEGORY"
 	case errors.Is(err, usecase.ErrInvalidLimitMinor):
 		reason = "INVALID_LIMIT_MINOR"
+	case errors.Is(err, usecase.ErrInvalidAmount):
+		reason = "INVALID_AMOUNT_MINOR"
+	case errors.Is(err, usecase.ErrInvalidDescription):
+		reason = "INVALID_DESCRIPTION"
+	case errors.Is(err, usecase.ErrInvalidDate):
+		reason = "INVALID_DATE"
+	case errors.Is(err, usecase.ErrInvalidPeriod):
+		reason = "INVALID_PERIOD"
+	case errors.Is(err, usecase.ErrBudgetExceeded):
+		code, reason = codes.FailedPrecondition, "BUDGET_EXCEEDED"
 	case errors.Is(err, usecase.ErrInvalidUserID):
 		return status.Error(codes.Unauthenticated, usecase.ErrInvalidUserID.Error())
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return status.FromContextError(err).Err()
 	default:
-		return status.Error(codes.Internal, "budget service error")
+		return status.Error(codes.Internal, "ledger service error")
 	}
-	rpcStatus := status.New(codes.InvalidArgument, err.Error())
+	rpcStatus := status.New(code, err.Error())
 	withDetails, detailErr := rpcStatus.WithDetails(&errdetails.ErrorInfo{Reason: reason, Domain: "ledger"})
 	if detailErr != nil {
 		return rpcStatus.Err()
